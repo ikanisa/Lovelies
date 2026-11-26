@@ -1,18 +1,16 @@
 import { authenticate } from './auth.ts';
 import type { CandidateAuth } from './combined-anonymous-qualification.ts';
-import { getChallenge, handleFaceAuth } from './face-auth.ts';
+import { completeQualifiedManagedEnrollment, getChallenge, handleFaceAuth } from './face-auth.ts';
 import { ApiError, jsonBody, type AppContext } from './types.ts';
 
 const proof=/^\/auth\/face\/proof\/([0-9a-f-]{36})\/[0-2]$/;
 const unavailable=()=>new ApiError(503,'combined_route_unqualified');
 export function isCombinedFaceCaptureRoute(path:string,method:string):boolean{
   return method==='GET'&&path==='/auth/face/policy'||
-    method==='POST'&&['/auth/face/registration/challenge','/auth/face/challenge'].includes(path)||
+    method==='POST'&&['/auth/face/registration/challenge','/auth/face/registration/complete','/auth/face/challenge'].includes(path)||
     method==='PUT'&&proof.test(path);
 }
-/** Only still-image policy, exact challenges and signed capture staging.
- * Completing a challenge mints or upgrades a session and is not part of
- * this qualification. The production entrypoint never calls this module. */
+/** Initial enrollment only. Returning completion and recovery remain closed. */
 export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
   const path=new URL(request.url).pathname;
   if(ctx.env.APP_ENV!=='test'||!isCombinedFaceCaptureRoute(path,request.method))throw unavailable();
@@ -22,6 +20,18 @@ export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:
     await custody.assertAnonymousSession(actor.accountId,actor.sessionId);
     return actor;
   };
+  if(path==='/auth/face/registration/complete'){
+    const stage=custody.stageManagedEnrollment,bind=custody.bindManagedEnrollment;
+    if(!stage||!bind)throw unavailable();
+    return completeQualifiedManagedEnrollment(request,ctx,{
+      assertPredecessor:async(account,session)=>{
+        const actor=await anonymous();
+        if(actor.accountId!==account||actor.sessionId!==session)throw new ApiError(403,'enrollment_scope_invalid');
+      },
+      beforeUpgrade:(input,restore)=>stage(input,restore),
+      bindSuccessor:(account,predecessor,successor)=>bind(account,predecessor,successor.id),
+    });
+  }
   let needsCustody=false;
   if(path==='/auth/face/registration/challenge'){
     const input=await jsonBody(request.clone(),4096);

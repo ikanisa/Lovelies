@@ -142,11 +142,13 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
             response=await qualifyFaceCapture(request,ctx,candidate);
           }else if(candidate){
             const actor=await authenticate(request,ctx);
-            if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');
-            await candidate.assertAnonymousSession(actor.accountId,actor.sessionId);
+            const assertCurrent=actor.authMethod==='anonymous'?candidate.assertAnonymousSession:
+              path==='/me'?candidate.assertManagedRegisteredSession:undefined;
+            if(!assertCurrent)throw new ApiError(503,'combined_route_unqualified');
+            await assertCurrent(actor.accountId,actor.sessionId);
             const found=await handleAuth(request,ctx);
             if(!found)throw new ApiError(404,'route_not_found');
-            await candidate.assertAnonymousSession(actor.accountId,actor.sessionId);
+            await assertCurrent(actor.accountId,actor.sessionId);
             response=found;
           }else{
             if(path==='/auth/anonymous'&&request.method==='POST')await limitAuth(request,ctx,'anonymous');

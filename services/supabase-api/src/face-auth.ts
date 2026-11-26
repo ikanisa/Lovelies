@@ -1,9 +1,10 @@
 import { assertAudienceCapability, audienceChallengeAuthority } from './audience.ts';
 import { nextTerminalFaceProofs } from './cleanup-scan.ts';
 import { ApiError, digest, jsonBody, ok, record, stable, uuid, type Actor, type AppContext } from './types.ts';
-import { accountRoles, assertEnrollmentActor, authenticate, base64url, decodeBase64url, insertPreparedSession, opaque, prepareSession, type AccountRow } from './auth.ts';
+import { accountRoles, assertEnrollmentActor, authenticate, base64url, decodeBase64url, insertPreparedSession, opaque, prepareSession, type AccountRow, type PreparedSession } from './auth.ts';
 import { beginFaceChallengeMediaWrite, completeUndispatchedMediaWrite, settleMediaWrite } from './operations.ts';
 import { lifecycleOperation, lifecycleAuthority, commitLifecycle } from './face-profile.ts';
+import type { RestoreTransactionScope } from './restore-transaction.ts';
 import { selectedGeneration, assertGeneration } from './inference-generation.ts';
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_TEMPLATE_BYTES = 64 * 1024;
@@ -1201,7 +1202,12 @@ function validateVerdict(verdict: Record<string, any>, challenge: Challenge, row
     if (challenge.purpose === 'replacement' && verdict.enrollment_verified !== true)
         throw new ApiError(503, 'face_verdict_invalid');
 }
-async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext): Promise<Response> {
+type ManagedEnrollment = {
+    assertPredecessor(account: string, session: string): Promise<void>;
+    beforeUpgrade(input: Readonly<{account: string; session: string; challenge: string; successor: string; manifestHash: string}>, restore: RestoreTransactionScope): Promise<void>;
+    bindSuccessor(account: string, predecessor: string, successor: PreparedSession): Promise<void>;
+};
+async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext, managed?: ManagedEnrollment): Promise<Response> {
     verifierAvailable(ctx);
     const input = await jsonBody(request, 2048), challenge = (await getChallenge(uuid(input.challenge_id), ctx));
     if (Object.keys(input).some(key => !['challenge_id', 'device_signature'].includes(key)) || (purpose === 'lifecycle' ? !(await lifecycleOperation(challenge.id, ctx)) : challenge.purpose !== purpose))
@@ -1215,6 +1221,12 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
         const actor = await authenticate(request, ctx);
         if (actor.accountId !== challenge.account_id || actor.sessionId !== challenge.session_id)
             throw new ApiError(403, 'enrollment_scope_invalid');
+    }
+    if (managed) {
+        if (purpose !== 'registration' || recovery || lifecycle || challenge.profile_id !== null || !challenge.session_id ||
+            await ctx.db.one('SELECT 1 FROM face_enrollment_intents WHERE challenge_id=?', challenge.id))
+            throw new ApiError(503, 'combined_route_unqualified');
+        await managed.assertPredecessor(challenge.account_id, challenge.session_id);
     }
     const rows = (await captures(challenge, ctx));
     if (rows.length !== challenge.required_captures || rows.some((row, index) => row.capture_index !== index) ||
@@ -1260,7 +1272,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
                     customMetadata: { purpose: 'registered_face_reference', model_id: modelId!, revision: revision!, template_digest: templateDigest! } });
                 (await settleMediaWrite(ctx, writeId));
                 (await assertChallenge(challenge, ctx, 'verifying'));
-                if (lifecycle) {
+                if (lifecycle || managed) {
                     const head = await ctx.env.PHOTOS.head(templateKey!);
                     (await assertChallenge(challenge, ctx, 'verifying'));
                     if (!head || head.size !== bytes.length || head.customMetadata?.revision !== revision || head.customMetadata?.model_id !== modelId || head.customMetadata?.template_digest !== templateDigest)
@@ -1290,8 +1302,10 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
         const prepared = await prepareSession({ accountId: account.id, roles: accountRoles(account.roles_json),
             authEpoch: accountEpoch, authMethod: 'registered_face', profileRevision: revision!, profileEpoch,
             consentId: challenge.consent_id, deviceId: challenge.device_id, deviceRevision: challenge.device_revision }, ctx);
-        (await ctx.db.transaction(async () => {
+        (await ctx.db.transaction(async restore => {
             (await assertChallenge(challenge, ctx, 'verifying'));
+            if (managed) await managed.beforeUpgrade({account: account.id, session: challenge.session_id!, challenge: challenge.id,
+                successor: prepared.id, manifestHash: await digest(stable(manifest(rows)))}, restore);
             if (purpose === 'registration') {
                 if (challenge.profile_id === null) {
                     (await ctx.db.run(`INSERT INTO face_profiles(account_id,id,revision,model_id,template_key,template_digest,status,
@@ -1332,6 +1346,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
             (await ctx.db.run(`UPDATE auth_challenges SET status='used',used_at=? WHERE id=?`, ctx.now(), challenge.id));
             assertGeneration(challenge.engine_identity, ctx.env);
             (await insertPreparedSession(prepared, ctx));
+            if (managed) await managed.bindSuccessor(account.id, challenge.session_id!, prepared);
             assertGeneration(challenge.engine_identity, ctx.env);
         }));
         committed = true;
@@ -1433,6 +1448,11 @@ export async function cleanupFaceProofs(ctx: AppContext): Promise<void> {
       WHERE (k.expires_at<=? OR k.revoked_at IS NOT NULL OR k.consumed_at IS NOT NULL)
       AND k.created_at<=? AND NOT EXISTS(SELECT 1 FROM face_recovery_intents i WHERE i.key_id=k.id) LIMIT 100)`, ctx.now(), ctx.now() - RECOVERY_RECEIPT_MS));
     }));
+}
+/** Exact initial enrollment only. Not reachable from the deployed constructor. */
+export async function completeQualifiedManagedEnrollment(request: Request, ctx: AppContext, managed: ManagedEnrollment): Promise<Response> {
+    if (ctx.env.APP_ENV !== 'test') throw new ApiError(503, 'combined_route_unqualified');
+    return complete(request, 'registration', ctx, managed);
 }
 export async function handleFaceAuth(request: Request, ctx: AppContext): Promise<Response | null> {
     const path = new URL(request.url).pathname;

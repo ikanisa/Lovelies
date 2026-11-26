@@ -1,7 +1,12 @@
 import { authenticate, assertRefreshActor, insertPreparedSession, prepareSession } from './auth.ts';
 import { ApiError, digest, jsonBody, ok, stable, type AppContext } from './types.ts';
 
+import type { RestoreTransactionScope } from './restore-transaction.ts';
+
 export type CandidateAuth={
+  stageManagedEnrollment?(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string}>,restore:RestoreTransactionScope):Promise<void>;
+  bindManagedEnrollment?(account:string,predecessor:string,successor:string):Promise<void>;
+  assertManagedRegisteredSession?(account:string,session:string):Promise<void>;
   assertAnonymousSession(account:string,session:string):Promise<void>;
   prepareAnonymousSignup?(account:string,attempt:string):Promise<string>;
   bindAnonymousSession?(binding:string,account:string,session:string):Promise<void>;

@@ -7,6 +7,7 @@ import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.t
 import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
 import { createApp, createCombinedQualificationHandler, createHandler } from '../src/index.ts';
 import { insertPreparedSession, prepareSession } from '../src/auth.ts';
+import { restoreOperationID } from '../src/restore-transaction.ts';
 import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
 import { captureProofs, enroll, faceVerifierFixture } from './runtime-harness.mjs';
 
@@ -436,21 +437,20 @@ test('test-only logout endpoint binds the signed app session and ignores no subs
   assert.equal(Number((await f.h.engine.query('SELECT count(*) AS n FROM auth.sessions WHERE id=$1',[sibling])).rows[0].n),1);
 });
 
-function faceHTTP(f) {
-  const unused={fetch:async()=>assert.fail('capture staging must not call inference')};
-  const ctx=createApp(f.db,{...f.context.env,FACE_AUTH_VERIFIER:unused},f.config.now);
-  const edge=createCombinedQualificationHandler(ctx,f.custody);
+function faceHTTP(f,fetch=async()=>assert.fail('capture staging must not call inference'),custody=f.custody) {
+  const ctx=createApp(f.db,{...f.context.env,FACE_AUTH_VERIFIER:{fetch}},f.config.now);
+  const edge=createCombinedQualificationHandler(ctx,custody);
   return {json:async(path,{token,body,raw,method=body?'POST':'GET',headers={}}={},status=200)=>{
     const response=await edge(new Request('https://fixture.invalid'+path,{method,
       body:body?JSON.stringify(body):raw,headers:{...headers,...(body?{'content-type':'application/json'}:{}),
         ...(token?{authorization:'Bearer '+token}:{})}}));
     const payload=await response.json();
-    assert.equal(response.status,status,JSON.stringify(payload));
+    assert([status].flat().includes(response.status),JSON.stringify(payload));
     return payload;
   }};
 }
 
-test('v21 stages three signed still captures under the exact managed enrollment session, but cannot finish enrollment',async t=>{
+test('v21 stages three signed still captures and fails closed without enrollment custody',async t=>{
   const f=await setup(t,{validityMs:3600000}),local=faceHTTP(f),http=signupHTTP(f);
   const policy=await local.json('/auth/face/policy');
   assert.equal(policy.required_captures,3);
@@ -468,7 +468,8 @@ test('v21 stages three signed still captures under the exact managed enrollment 
   assert.equal(challenge.purpose,'registration');
   assert.equal(challenge.account_id,signup.account_id);
   const completion=await captureProofs(local,challenge,key.privateKey,{token});
-  await local.json('/auth/face/registration/complete',{body:completion,token},503);
+  const stagingOnly=faceHTTP(f,undefined,{assertAnonymousSession:f.custody.assertAnonymousSession});
+  await stagingOnly.json('/auth/face/registration/complete',{body:completion,token},503);
   const me=await (await http.read(token)).json();
   assert.equal(me.auth_method,'anonymous');
   assert.equal(me.authenticated,false);
@@ -489,4 +490,96 @@ test('v21 stages exactly one signed still capture for a returning registered ref
   await local.json('/auth/face/proof/'+challenge.challenge_id+'/1',{method:'PUT'},400);
   const completion=await captureProofs(local,challenge,registered.keys.privateKey);
   await local.json('/auth/face/complete',{body:completion},503);
+});
+
+
+async function managedEnrollment(f,{verdict,binding}={}){
+  let calls=0;
+  const local=faceHTTP(f,async request=>{
+    calls++;
+    const form=await request.formData(),envelope=JSON.parse(String(form.get('envelope')));
+    const result=await faceVerifierFixture(envelope,form);
+    return Response.json(verdict ? verdict(result) : result);
+  },binding||f.custody);
+  const signup=await (await signupHTTP(f).create({operation_key:randomUUID()})).json();
+  const token=signup.access_token;
+  const key=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  await f.db.run(`INSERT INTO account_audience(account_id,age_band,status,version,declared_at,policy_version)
+    VALUES(?,'18_plus','eligible',1,?,'audience-2026-10-24-v1')`,signup.account_id,f.config.now());
+  const challenge=await local.json('/auth/face/registration/challenge',{token,body:{
+    device_public_jwk:await crypto.subtle.exportKey('jwk',key.publicKey),
+    consent:{purpose:'face_authentication',granted:true,policy_version:'face-policy-fixture-v1'}}},201);
+  const body=await captureProofs(local,challenge,key.privateKey,{token});
+  return {local,signup,token,challenge,calls:()=>calls,finish:status=>local.json('/auth/face/registration/complete',{token,body},status)};
+}
+
+test('v21 initial enrollment transfers exact managed custody and consumes its challenge without redispatch or credential replay',async t=>{
+  const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
+  assert.equal(flow.calls(),0);
+  const [old]=await f.bindings(),reply=await flow.finish(200),[binding]=await f.bindings();
+  assert.equal(reply.account_id,flow.signup.account_id);
+  assert.equal(reply.auth_method,'registered_face');
+  assert.equal(reply.status,'authenticated');
+  assert.notEqual(reply.access_token,flow.token);
+  assert(!JSON.stringify(reply).includes(f.tokens.refresh_token));
+  assert.equal(binding.id,old.id);assert.equal(binding.ciphertext,old.ciphertext);
+  assert.equal(binding.auth_user_id,old.auth_user_id);assert.equal(binding.auth_session_id,old.auth_session_id);
+  assert.notEqual(binding.local_session_id,old.local_session_id);
+  assert.equal((await flow.local.json('/me',{token:reply.access_token})).auth_method,'registered_face');
+  await flow.local.json('/me',{token:flow.token},401);
+  await flow.finish(409);
+  assert.equal(flow.calls(),1);assert.equal(f.calls(),1);assert.equal(f.refreshCalls(),0);
+  const op=await restoreOperationID(flow.signup.account_id,'managed-initial-enrollment-v1',flow.challenge.challenge_id);
+  const record=await f.journal.lookup(op);
+  assert.equal(record.status,'committed');
+  assert.deepEqual(record.plan.events.map(x=>[x.kind,x.scope.session_id]),[['session-retired',old.local_session_id]]);
+});
+
+test('rejected enrollment verdict never transfers custody, activates a profile, or issues a successor',async t=>{
+  const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f,{verdict:result=>({...result,identity_verified:false})});
+  const [old]=await f.bindings();
+  await flow.finish(401);
+  assert.equal(flow.calls(),1);
+  assert.equal((await f.bindings())[0].local_session_id,old.local_session_id);
+  assert.equal((await flow.local.json('/me',{token:flow.token})).auth_method,'anonymous');
+  assert.equal((await privateRows(f.h,'SELECT id FROM lovelies_private.face_profiles')).length,0);
+});
+
+test('provider loss at the final enrollment guard rolls back profile, successor and custody transfer',async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  const binding={...f.custody,bindManagedEnrollment:async(...args)=>{
+    await f.custody.bindManagedEnrollment(...args);
+    f.clock.at=f.tokens.expires_at+1;
+  }};
+  const flow=await managedEnrollment(f,{binding}),[old]=await f.bindings();
+  const reply=await flow.finish(503);
+  assert.equal(reply.access_token,undefined);
+  assert.equal((await f.bindings())[0].local_session_id,old.local_session_id);
+  assert.equal((await privateRows(f.h,'SELECT id FROM lovelies_private.face_profiles')).length,0);
+  assert.equal((await privateRows(f.h,"SELECT id FROM lovelies_private.sessions WHERE auth_method='registered_face'")).length,0);
+  assert.equal(flow.calls(),1);
+});
+
+
+test('loss after SQL commit returns no credentials and never repeats the enrollment write',async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  const binding={...f.custody,bindManagedEnrollment:async(...args)=>{
+    await f.custody.bindManagedEnrollment(...args);
+    f.faults.commitReply=true;
+  }};
+  const flow=await managedEnrollment(f,{binding}),[old]=await f.bindings();
+  const response=await flow.finish(503);
+  assert.equal(response.access_token,undefined);
+  assert.equal(response.refresh_token,undefined);
+  const [current]=await f.bindings();
+  assert.notEqual(current.local_session_id,old.local_session_id);
+  assert.equal(current.auth_session_id,old.auth_session_id);
+  const profiles=await privateRows(f.h,'SELECT id,template_key FROM lovelies_private.face_profiles');
+  assert.equal(profiles.length,1);
+  assert(await f.context.env.PHOTOS.head(profiles[0].template_key),'committed reference remains in private Storage');
+  // The independently journaled operation remains pending until readback.
+  // In either case the original credential cannot start another enrollment.
+  const repeat=await flow.finish([401,409,503]);
+  assert.equal(repeat.access_token,undefined);
+  assert.equal(flow.calls(),1);
 });

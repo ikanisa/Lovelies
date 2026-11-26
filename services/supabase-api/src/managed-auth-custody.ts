@@ -1,6 +1,7 @@
 import type { ManagedAuthProvider, ManagedTokens } from './managed-auth-provider.ts';
 import type { RestoreJournalClient } from './restore-journal.ts';
 import { assertNoManagedRefreshDispatch, claimManagedLocalLogout, claimManagedRefresh, claimManagedSignup } from './managed-auth-signup-fence.ts';
+import { restoreOperationID, type RestoreTransactionScope } from './restore-transaction.ts';
 import { ApiError, digest, stable, uuid, type Database } from './types.ts';
 
 type Scope = { id: string; account_id: string; incarnation_id: string; auth_user_id: string; auth_session_id: string };
@@ -256,6 +257,34 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
         });
       }catch{return fail('managed_auth_logout_unresolved');}
     },
+    async stageManagedEnrollment(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string}>,restore:RestoreTransactionScope):Promise<void> {
+      const {account,session,challenge,successor,manifestHash}=input;
+      if(account!==uuid(account)||session!==uuid(session)||challenge!==uuid(challenge)||successor!==uuid(successor)||
+        session===successor||!/^[0-9a-f]{64}$/.test(manifestHash))return fail();
+      await checkBound(account,session);
+      await assertNoManagedRefreshDispatch(config.journal,await databaseLineage(db),account,session);
+      const liveSessions=await db.all<{id:string}>('SELECT id FROM sessions WHERE account_id=? AND revoked_at IS NULL ORDER BY id LIMIT 2',account);
+      if(liveSessions.length!==1||liveSessions[0].id!==session)return fail('managed_auth_enrollment_scope_changed');
+      restore.operation({operation_id:await restoreOperationID(account,'managed-initial-enrollment-v1',challenge),
+        input_hash:await digest(stable({protocol:'managed-initial-enrollment-v1',account,session,challenge,manifestHash})),allocations:{id_0:successor}});
+      await restore.restrict('session-retired',{account_id:account,session_id:session});
+    },
+    async bindManagedEnrollment(account:string,predecessor:string,successor:string):Promise<void> {
+      db.beforeCommit(()=>checkBound(account,successor,undefined,'registered_face'));
+      const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",predecessor,account);
+      const local=await activeLocal(account,successor,false,'registered_face');
+      if(!row||!local||successor===predecessor||row.incarnation_id!==await lineage(db)||!await present(db,row,now())||
+        local.expires_at>(row.tokens_expires_at??0)||!await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND revoked_at IS NOT NULL AND auth_method=?',predecessor,account,'anonymous'))
+        return fail('managed_auth_local_binding_invalid');
+      await openSeal(key,row);
+      // The provider session did not change. Its authenticated ciphertext
+      // stays bound to the same ID, account, lineage, provider user and session.
+      await db.run("UPDATE managed_auth_bindings SET local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND local_session_id=? AND state='bound'",
+        successor,local.refresh_expires_at,now(),row.id,predecessor);
+    },
+    async assertManagedRegisteredSession(account:string,session:string):Promise<void>{
+      await db.read(()=>checkBound(account,session,undefined,'registered_face'));
+    },
     async assertAnonymousSession(account:string,session:string):Promise<void> {
       const live=await db.read(async()=>{await checkBound(account,session);return databaseLineage(db);});
       // Even if a restore lost the local reservation record, the separately
@@ -264,10 +293,10 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
     }
   });
 
-  function activeLocal(account:string,session:string,forRefresh=false) {
+  function activeLocal(account:string,session:string,forRefresh=false,method:'anonymous'|'registered_face'='anonymous') {
     return db.one<{expires_at:number;refresh_expires_at:number}>(`SELECT s.expires_at,s.refresh_expires_at FROM sessions s JOIN accounts a ON a.id=s.account_id
       WHERE s.id=? AND s.account_id=? AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.${forRefresh?'refresh_expires_at':'expires_at'}>?
-      AND s.auth_method='anonymous' AND a.identity_state=s.auth_method AND a.auth_epoch=s.auth_epoch AND a.disabled_at IS NULL`,session,account,now());
+      AND s.auth_method=? AND a.identity_state=s.auth_method AND a.auth_epoch=s.auth_epoch AND a.disabled_at IS NULL`,session,account,now(),method);
   }
   async function currentPredecessor(account:string,session:string):Promise<Row> {
     const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",session,account);
@@ -275,9 +304,9 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
     await openSeal(key,row);
     return row;
   }
-  async function checkBound(account:string,session:string,binding?:string):Promise<void> {
+  async function checkBound(account:string,session:string,binding?:string,method:'anonymous'|'registered_face'='anonymous'):Promise<void> {
     const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",session,account);
-    const local=await activeLocal(account,session);
+    const local=await activeLocal(account,session,false,method);
     if(!row||binding&&binding!==row.id||!local||local.expires_at>(row.tokens_expires_at??0)||
       row.incarnation_id!==await lineage(db)||!await present(db,row,now()))throw new ApiError(401,'managed_auth_session_invalid');
     if(await db.one(`SELECT id FROM managed_auth_bindings WHERE predecessor_session_id=?
