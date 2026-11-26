@@ -228,7 +228,7 @@ test('v21 HTTP qualification admits healthy combined DB, but blocks the ordinary
   const readiness=await ready.json();
   assert.equal(ready.status,200,JSON.stringify(readiness));
   assert.equal(readiness.schema_version,21);
-  assert.equal((await edge(synthetic,'/auth/session/refresh','POST')).status,503);
+  assert.equal((await edge(synthetic,'/auth/session/refresh/cancel','POST')).status,503);
   assert.equal((await edge(synthetic,'/_internal/maintenance','POST')).status,503);
   assert.equal((await edge(synthetic,'/me')).status,401);
   const prepared=await prepareSession({accountId:f.account,roles:['user'],authEpoch:1,authMethod:'anonymous'},context);
@@ -268,7 +268,9 @@ function signupHTTP(f,custody=f.custody) {
   const create=(body)=>handler(new Request('https://fixture.invalid/functions/v1/lovelies-api/auth/anonymous',
     {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}));
   const read=(token)=>handler(new Request('https://fixture.invalid/functions/v1/lovelies-api/me',{headers:{authorization:'Bearer '+token}}));
-  return {create,read};
+  const rotate=(body)=>handler(new Request('https://fixture.invalid/auth/session/refresh',
+    {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}));
+  return {create,read,rotate};
 }
 
 test('managed signup delivers only the committed Lovelies credentials and does not redeliver them on a repeat',async t=>{
@@ -322,4 +324,44 @@ test('a failed local signup commit never releases credentials and a subsequent r
   }
   assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.sessions'),[]);
   assert.equal(f.calls(),1);
+});
+
+test('managed refresh accepts only the app refresh credential, rotates an expired access session and denies predecessor reuse',async t=>{
+  const f=await setup(t,{validityMs:3600000}),http=signupHTTP(f),operation_key=randomUUID();
+  const initial=await http.create({operation_key:randomUUID()});
+  assert.equal(initial.status,201);
+  const prior=await initial.json();
+  assert.equal((await http.rotate({operation_key,refresh_token:'lvs_'+'X'.repeat(43)})).status,401);
+  assert.equal((await http.rotate({operation_key,refresh_token:prior.refresh_token,session_id:randomUUID()})).status,400);
+  assert.equal(f.refreshCalls(),0);
+  f.clock.at+=901000;
+  assert.equal((await http.read(prior.access_token)).status,401);
+  const result=await http.rotate({operation_key,refresh_token:prior.refresh_token});
+  assert.equal(result.status,200,await result.clone().text());
+  const successor=await result.json();
+  assert.equal(result.headers.get('cache-control'),'no-store, private');
+  assert.notEqual(successor.refresh_token,prior.refresh_token);
+  assert(!JSON.stringify(successor).includes('synthetic-refresh-after-rotation'));
+  assert.equal((await http.read(successor.access_token)).status,200);
+  assert.equal((await http.rotate({operation_key,refresh_token:prior.refresh_token})).status,401);
+  assert.equal(f.refreshCalls(),1);
+  const bindings=await f.bindings(),before=bindings.find(b=>b.operation==='signup'),after=bindings.find(b=>b.operation==='refresh');
+  assert.equal(before.state,'superseded');
+  assert.equal(before.ciphertext,null);
+  assert.equal(after.predecessor_session_id,before.local_session_id);
+  assert.equal(after.state,'bound');
+});
+
+test('managed refresh uncertainty returns no app credentials, blocks protected old session and refuses duplicate dispatch',async t=>{
+  const f=await setup(t,{refreshMode:'timeout',validityMs:3600000}),http=signupHTTP(f),operation_key=randomUUID();
+  const initial=await http.create({operation_key:randomUUID()});
+  assert.equal(initial.status,201);
+  const prior=await initial.json();
+  for(const key of [operation_key,operation_key,randomUUID()]){
+    const result=await http.rotate({operation_key:key,refresh_token:prior.refresh_token});
+    assert.equal(result.status,503);
+    assert.deepEqual(await result.json(),{error:{code:'managed_auth_refresh_outcome_unresolved'}});
+  }
+  assert.equal((await http.read(prior.access_token)).status,503);
+  assert.equal(f.refreshCalls(),1);
 });

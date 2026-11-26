@@ -1,18 +1,20 @@
-import { insertPreparedSession, prepareSession } from './auth.ts';
+import { assertRefreshActor, insertPreparedSession, prepareSession } from './auth.ts';
 import { ApiError, digest, jsonBody, ok, stable, type AppContext } from './types.ts';
 
 export type CandidateAuth={
   assertAnonymousSession(account:string,session:string):Promise<void>;
   prepareAnonymousSignup?(account:string,attempt:string):Promise<string>;
   bindAnonymousSession?(binding:string,account:string,session:string):Promise<void>;
+  prepareAnonymousRefresh?(account:string,predecessor:string,attempt:string):Promise<string>;
+  bindAnonymousRefresh?(binding:string,account:string,predecessor:string,successor:string):Promise<void>;
 };
 const encoder=new TextEncoder();
 const retry=()=>new ApiError(503,'managed_auth_signup_outcome_unresolved');
-function exactOperationKey(input:Record<string,unknown>):string{
+function exactOperationKey(input:Record<string,unknown>,expected=['operation_key']):string{
   const key=input.operation_key;
-  if(Object.keys(input).length!==1||typeof key!=='string'||
+  if(Object.keys(input).length!==expected.length||!expected.every(field=>Object.hasOwn(input,field))||typeof key!=='string'||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key))
-    throw new ApiError(400,'managed_auth_signup_input_invalid');
+    throw new ApiError(400,expected.length===1?'managed_auth_signup_input_invalid':'managed_auth_refresh_input_invalid');
   return key;
 }
 async function stableID(ctx:AppContext,kind:string,attempt:string):Promise<string>{
@@ -55,4 +57,44 @@ export async function qualifyAnonymousSignup(request:Request,ctx:AppContext,cust
     await custody.assertAnonymousSession(accountId,prepared.id);
   }catch{throw retry();}
   return ok(prepared.credentials,201);
+}
+
+type RefreshPredecessor={id:string;account_id:string;expires_at:number;auth_epoch:number;auth_method:string;refresh_consumed_at:number|null};
+const refreshUnresolved=()=>new ApiError(503,'managed_auth_refresh_outcome_unresolved');
+/** Test-only delivery of freshly committed credentials. Exact predecessor is
+ * authorized by its own distinct app refresh credential, not caller IDs or a
+ * provider JWT. Retry cannot get a second dispatch or old credentials. */
+export async function qualifyAnonymousRefresh(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
+  if(ctx.env.APP_ENV!=='test'||!custody.prepareAnonymousRefresh||!custody.bindAnonymousRefresh)
+    throw new ApiError(503,'combined_route_unqualified');
+  const body=await jsonBody(request,1024),attempt=exactOperationKey(body,['operation_key','refresh_token']);
+  if(typeof body.refresh_token!=='string'||!/^lvs_[A-Za-z0-9_-]{43}$/.test(body.refresh_token))
+    throw new ApiError(401,'refresh_invalid');
+  const refreshHash=await digest(body.refresh_token);
+  const demand=async()=>{
+    const prior=await ctx.db.one<RefreshPredecessor>(`SELECT id,account_id,expires_at,auth_epoch,auth_method,refresh_consumed_at
+      FROM sessions WHERE refresh_hash=?`,refreshHash);
+    if(!prior||prior.auth_method!=='anonymous'||prior.refresh_consumed_at!==null)throw new ApiError(401,'refresh_invalid');
+    const actor={accountId:prior.account_id,sessionId:prior.id,roles:['user'],expiresAt:prior.expires_at,
+      authEpoch:prior.auth_epoch,authMethod:'anonymous' as const};
+    await assertRefreshActor(actor,ctx,true);
+    return actor;
+  };
+  const actor=await ctx.db.read(demand);
+  const operation_id=await stableID(ctx,'rotation-operation',stable({account:actor.accountId,predecessor:actor.sessionId,attempt}));
+  const input_hash=await digest(stable({route:'managed-anonymous-rotation-v1',operation_id,predecessor:actor.sessionId}));
+  const bind=custody.bindAnonymousRefresh;
+  try{
+    const binding=await custody.prepareAnonymousRefresh(actor.accountId,actor.sessionId,attempt);
+    const prepared=await prepareSession({accountId:actor.accountId,roles:actor.roles,authEpoch:actor.authEpoch,authMethod:'anonymous'},ctx);
+    await ctx.db.transaction(async()=>{
+      const current=await demand();
+      if(current.accountId!==actor.accountId||current.sessionId!==actor.sessionId||current.authEpoch!==actor.authEpoch)
+        throw refreshUnresolved();
+      await insertPreparedSession(prepared,ctx,true);
+      await bind(binding,actor.accountId,actor.sessionId,prepared.id);
+    },{operation_id,input_hash,allocations:{id_0:actor.sessionId},events:[]});
+    await custody.assertAnonymousSession(actor.accountId,prepared.id);
+    return ok(prepared.credentials);
+  }catch{throw refreshUnresolved();}
 }

@@ -17,7 +17,7 @@ import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
 import { databaseReadiness } from './schema-readiness.ts';
 import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
-import { qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
+import { qualifyAnonymousRefresh,qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
@@ -91,6 +91,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
       const path=new URL(failedRequest.url).pathname;
       if(candidate&&failedRequest.method==='POST'&&path==='/auth/anonymous'&&(!(error instanceof ApiError)||error.status>=500))
         return ok({error:{code:'managed_auth_signup_outcome_unresolved'}},503);
+      if(candidate&&failedRequest.method==='POST'&&path==='/auth/session/refresh'&&(!(error instanceof ApiError)||error.status>=500))
+        return ok({error:{code:'managed_auth_refresh_outcome_unresolved'}},503);
       if(/^\/downloads\/v2\/(sign|status|content)$/.test(path)&&(!(error instanceof ApiError)||error.status>=500))
         return ok({error:{code:'download_operation_outcome_unresolved'}},503);
       return failure(error);
@@ -101,7 +103,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
         if(origin&&!allowed.has(origin))throw new ApiError(403,'origin_not_allowed');
         const path=new URL(request.url).pathname;
         const qualifySignup=candidate&&request.method==='POST'&&path==='/auth/anonymous';
-        if(candidate&&!qualifySignup&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
+        const qualifyRefresh=candidate&&request.method==='POST'&&path==='/auth/session/refresh';
+        if(candidate&&!qualifySignup&&!qualifyRefresh&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
           throw new ApiError(503,'combined_route_unqualified');
         if(request.method==='OPTIONS'){
           if(!origin)throw new ApiError(403,'origin_required');
@@ -126,6 +129,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
           await requireCurrentDatabase();
           if(candidate&&qualifySignup){
             response=await qualifyAnonymousSignup(request,ctx,candidate);
+          }else if(candidate&&qualifyRefresh){
+            response=await qualifyAnonymousRefresh(request,ctx,candidate);
           }else if(candidate){
             const actor=await authenticate(request,ctx);
             if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');

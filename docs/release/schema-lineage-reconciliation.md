@@ -240,7 +240,7 @@ regression, removing the local refresh reservation does not restore access:
 the independently retained effect prevents a positive response before any
 new refresh attempt. No provider transport is called by protected reads.
 
-Other routes, including refresh, face registration/login,
+Other routes, including refresh cancellation, face registration/login,
 sharing, privacy, Operator and scheduled maintenance are not enabled in this
 v21 HTTP lane. The test factory cannot be selected by the deployed entrypoint.
 HTTP/callback integration and exact provider disposition still precede any
@@ -257,3 +257,12 @@ provider replies and uncertain database commits do not redispatch or deliver
 credentials. This deliberately does not claim safe redelivery, lost reply
 recovery, renewal or legacy native wire compatibility; production request
 identity, recovery semantics and key rotation need separate qualification.
+
+Test-only `POST /auth/session/refresh` now admits the exact Lovelies refresh
+credential (not the access JWT or caller-provided account ID) and a UUIDv4
+operation key. The predecessor-specific independent dispatch, matching provider
+identities and atomic successor/retirement controls remain in force. The
+qualification includes expired Lovelies access JWTs with still-valid refresh
+authority, replay denial and a lost provider reply. No provider credentials
+are sent to the app. The production wire, recovery/redelivery and cancellation
+protocols are not switched to this route.
