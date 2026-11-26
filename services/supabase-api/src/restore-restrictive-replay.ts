@@ -2,7 +2,7 @@ import type { SqlConnection } from './database.ts';
 import type { RestoreEventReceipt } from './restore-journal.ts';
 import { ApiError, stable } from './types.ts';
 
-const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired']);
+const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started']);
 const unavailable = (): never => { throw new ApiError(503, 'restore_reconciliation_required'); };
 
 /** Intentionally narrow: a plan containing any unsupported restriction leaves
@@ -50,6 +50,31 @@ export async function replayRestrictions(tx: SqlConnection, receipts: readonly R
       if(rows.length&&(rows[0].request_id!==s.guardian_request_id||rows[0].child_account_id!==s.child_account_id||rows[0].purpose!==s.purpose))return unavailable();
       await tx.query("UPDATE guardian_purpose_approvals SET status='revoked',revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND request_id=$3 AND child_account_id=$4 AND purpose=$5",
         [recorded_at,s.guardian_approval_id,s.guardian_request_id,s.child_account_id,s.purpose]);
+    } else if (event.kind === 'sharing-request-retired') {
+      const rows=await tx.query<{sender_id:string;recipient_id:string}>('SELECT sender_id,recipient_id FROM sharing_requests WHERE id=$1',[s.request_id]);
+      if(rows.length&&(rows[0].sender_id!==s.sender_id||rows[0].recipient_id!==s.recipient_id))return unavailable();
+      const conflicting=await tx.query('SELECT id FROM media_grants WHERE request_id=$1 AND (owner_id<>$2 OR recipient_id<>$3) LIMIT 1',
+        [s.request_id,s.sender_id,s.recipient_id]);
+      if(conflicting.length)return unavailable();
+      await tx.query("UPDATE sharing_requests SET status='revoked',updated_at=greatest(updated_at,$1) WHERE id=$2 AND sender_id=$3 AND recipient_id=$4 AND status IN('requested','accepted')",
+        [recorded_at,s.request_id,s.sender_id,s.recipient_id]);
+      await tx.query('UPDATE media_grants SET active=0,revoked_at=coalesce(revoked_at,$1) WHERE request_id=$2 AND owner_id=$3 AND recipient_id=$4',
+        [recorded_at,s.request_id,s.sender_id,s.recipient_id]);
+    } else if (event.kind === 'media-grant-retired') {
+      const rows=await tx.query<{request_id:string;owner_id:string;recipient_id:string;asset_id:string}>(
+        'SELECT request_id,owner_id,recipient_id,asset_id FROM media_grants WHERE id=$1',[s.grant_id]);
+      if(rows.length&&(rows[0].request_id!==s.request_id||rows[0].owner_id!==s.owner_id||rows[0].recipient_id!==s.recipient_id||rows[0].asset_id!==s.asset_id))return unavailable();
+      await tx.query('UPDATE media_grants SET active=0,revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND request_id=$3 AND owner_id=$4 AND recipient_id=$5 AND asset_id=$6',
+        [recorded_at,s.grant_id,s.request_id,s.owner_id,s.recipient_id,s.asset_id]);
+    } else if (event.kind === 'privacy-hold-started') {
+      const rows=await tx.query<{subject_id:string;legal_hold:number;restore_hold_episode_id:string|null}>(
+        'SELECT subject_id,legal_hold,restore_hold_episode_id FROM privacy_requests WHERE id=$1',[s.request_id]);
+      if(rows.length){
+        const row=rows[0];
+        if(row.subject_id!==s.account_id||row.legal_hold===1&&row.restore_hold_episode_id!==s.hold_id)return unavailable();
+        await tx.query('UPDATE privacy_requests SET legal_hold=1,restore_hold_episode_id=$1 WHERE id=$2 AND subject_id=$3',
+          [s.hold_id,s.request_id,s.account_id]);
+      }
     } else {
       await tx.query('UPDATE accounts SET disabled_at=coalesce(disabled_at,$1) WHERE id=$2 AND auth_epoch=$3', [recorded_at,s.account_id,Number(s.auth_epoch)]);
     }

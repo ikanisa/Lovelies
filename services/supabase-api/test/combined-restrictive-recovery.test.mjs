@@ -6,7 +6,7 @@ import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { downloadReservationInput } from '../../restore-journal/test/download-issuance.fixture.mjs';
 import { env, event } from '../../restore-journal/test/fixtures.mjs';
 
-async function combined(t,{sessions=false,face=false,guardian=false}={}) {
+async function combined(t,{sessions=false,face=false,guardian=false,sharing=false,privacy=false}={}) {
   const f = await fixture(t);
   f.target = await seedAccount(f.h);
   if(sessions){
@@ -34,6 +34,28 @@ async function combined(t,{sessions=false,face=false,guardian=false}={}) {
         VALUES($1,$3,$4,$5,1,'face_authentication','fixture','approved',1,10000),
           ($2,$3,$4,$5,1,'photo_matching','fixture','approved',1,10000)`,[f.approval,f.otherApproval,f.guardianRequest,f.target,f.guardian]);
     });
+  }
+  if(sharing){
+    f.recipient=await seedAccount(f.h);f.otherRecipient=await seedAccount(f.h);
+    for(const field of ['asset','snapshot','preview','request','otherRequest','grant','otherGrant'])f[field]=randomUUID();
+    await asBackend(f.h.engine,async()=>{
+      await f.h.engine.query(`INSERT INTO lovelies_private.assets(id,owner_id,source,status,object_key,content_type,byte_size,version)
+        VALUES($1,$2,'personal','ready','synthetic/a','image/jpeg',1,'v1')`,[f.asset,f.target]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.sharing_snapshots(id,owner_id,source,version,graph_json,created_at,expires_at)
+        VALUES($1,$2,'personal','v1','{}',1,10000)`,[f.snapshot,f.target]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.sharing_previews(id,owner_id,snapshot_id,source,version,draft_version,pairs_json,manifest_json,created_at,expires_at)
+        VALUES($1,$2,$3,'personal','v1',1,'[{}]','{}',1,10000)`,[f.preview,f.target,f.snapshot]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.sharing_requests(id,preview_id,sender_id,recipient_id,source,asset_ids_json,status,created_at,expires_at,updated_at)
+        VALUES($1,$3,$4,$5,'personal',$7,'accepted',1,10000,1),($2,$3,$4,$6,'personal',$7,'accepted',1,10000,1)`,
+        [f.request,f.otherRequest,f.preview,f.target,f.recipient,f.otherRecipient,JSON.stringify([f.asset])]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.media_grants(id,request_id,owner_id,recipient_id,asset_id,active,created_at)
+        VALUES($1,$3,$5,$6,$8,1,1),($2,$4,$5,$7,$8,1,1)`,[f.grant,f.otherGrant,f.request,f.otherRequest,f.target,f.recipient,f.otherRecipient,f.asset]);
+    });
+  }
+  if(privacy){
+    f.privacyRequest=randomUUID();
+    await asBackend(f.h.engine,()=>f.h.engine.query(`INSERT INTO lovelies_private.privacy_requests(id,subject_id,requested_by,request_type,status,created_at,expires_at)
+      VALUES($1,$2,$2,'delete','pending_approval',1,10000)`,[f.privacyRequest,f.target]));
   }
   if(face){
     f.consent=randomUUID();f.matchConsent=randomUUID();f.profile=randomUUID();
@@ -99,7 +121,7 @@ test('rolled-back write replays only retirement; lost recovery ack preserves one
 
 test('unsupported restriction leaves the entire plan pending without a partial retirement or witness', async t=>{
   const f=await combined(t),target=f.target;
-  const op=intent([retirement(target),event('sharing-request-retired',{sender_id:target,recipient_id:randomUUID(),request_id:randomUUID()})]);
+  const op=intent([retirement(target),event('privacy-hold-ended',{account_id:target,request_id:randomUUID(),hold_id:randomUUID()})]);
   await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected:f.marker,...op});
   await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
   assert.equal((await accounts(f))[0].disabled_at,null);
@@ -233,4 +255,45 @@ test('guardian approval recovery retires the exact consent purpose, not the requ
   assert.equal(rows.find(row=>row.id===f.approval).status,'revoked');
   assert.deepEqual(rows.find(row=>row.id===f.otherApproval),{id:f.otherApproval,status:'approved',revoked_at:null});
   assert.equal((await privateRows(f.h,'SELECT state FROM lovelies_private.guardian_requests'))[0].state,'approved');
+});
+
+test('sharing recovery revokes one exact recipient request and does not revoke another recipient of the same asset',async t=>{
+  const f=await combined(t,{sharing:true});
+  await prepare(f,[event('sharing-request-retired',{sender_id:f.target,recipient_id:f.recipient,request_id:f.request})]);
+  await f.db.all('SELECT id FROM accounts');
+  const requests=await privateRows(f.h,'SELECT id,status FROM lovelies_private.sharing_requests');
+  assert.equal(requests.find(row=>row.id===f.request).status,'revoked');
+  assert.equal(requests.find(row=>row.id===f.otherRequest).status,'accepted');
+  const grants=await privateRows(f.h,'SELECT id,active FROM lovelies_private.media_grants');
+  assert.equal(grants.find(row=>row.id===f.grant).active,0);
+  assert.equal(grants.find(row=>row.id===f.otherGrant).active,1);
+});
+
+test('a conflicting media grant scope stays fenced and does not change either recipient',async t=>{
+  const f=await combined(t,{sharing:true});
+  const op=await prepare(f,[event('media-grant-retired',{owner_id:f.target,recipient_id:f.otherRecipient,grant_id:f.grant,request_id:f.request,asset_id:f.asset})]);
+  await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
+  const grants=await privateRows(f.h,'SELECT active FROM lovelies_private.media_grants');
+  assert.ok(grants.every(row=>row.active===1));
+  assert.equal((await f.journal.lookup(op.plan.operation_id)).status,'pending');
+  assert.deepEqual(await witnesses(f),[]);
+});
+
+test('privacy recovery reimposes only the exact hold and cannot report erasure',async t=>{
+  const f=await combined(t,{privacy:true}),hold=randomUUID();
+  await prepare(f,[event('privacy-hold-started',{account_id:f.target,request_id:f.privacyRequest,hold_id:hold})]);
+  await f.db.all('SELECT id FROM accounts');
+  const rows=await privateRows(f.h,'SELECT legal_hold,restore_hold_episode_id,status,completed_at FROM lovelies_private.privacy_requests');
+  assert.deepEqual(rows,[{legal_hold:1,restore_hold_episode_id:hold,status:'pending_approval',completed_at:null}]);
+});
+
+test('an exact grant withdrawal leaves the accepted request and other recipient intact',async t=>{
+  const f=await combined(t,{sharing:true});
+  await prepare(f,[event('media-grant-retired',{owner_id:f.target,recipient_id:f.recipient,grant_id:f.grant,request_id:f.request,asset_id:f.asset})]);
+  await f.db.all('SELECT id FROM accounts');
+  const grants=await privateRows(f.h,'SELECT id,active FROM lovelies_private.media_grants');
+  assert.equal(grants.find(row=>row.id===f.grant).active,0);
+  assert.equal(grants.find(row=>row.id===f.otherGrant).active,1);
+  const requests=await privateRows(f.h,'SELECT status FROM lovelies_private.sharing_requests');
+  assert.ok(requests.every(row=>row.status==='accepted'));
 });
