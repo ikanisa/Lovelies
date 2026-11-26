@@ -2,7 +2,7 @@ import type { SqlConnection } from './database.ts';
 import type { RestoreEventReceipt } from './restore-journal.ts';
 import { ApiError, stable } from './types.ts';
 
-const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started','global-retention-hold-started','asset-retention-hold-started','privacy-export-grant-retired','privacy-export-publication-retired']);
+const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started','global-retention-hold-started','asset-retention-hold-started','privacy-export-grant-retired','privacy-export-publication-retired','store-entitlement-retired','operator-capability-retired']);
 const unavailable = (): never => { throw new ApiError(503, 'restore_reconciliation_required'); };
 
 /** Intentionally narrow: a plan containing any unsupported restriction leaves
@@ -66,6 +66,26 @@ export async function replayRestrictions(tx: SqlConnection, receipts: readonly R
       if(rows.length&&(rows[0].request_id!==s.request_id||rows[0].owner_id!==s.owner_id||rows[0].recipient_id!==s.recipient_id||rows[0].asset_id!==s.asset_id))return unavailable();
       await tx.query('UPDATE media_grants SET active=0,revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND request_id=$3 AND owner_id=$4 AND recipient_id=$5 AND asset_id=$6',
         [recorded_at,s.grant_id,s.request_id,s.owner_id,s.recipient_id,s.asset_id]);
+    } else if (event.kind === 'store-entitlement-retired') {
+      const [row]=await tx.query<{account_id:string}>('SELECT account_id FROM store_subscriptions WHERE id=$1',[s.subscription_id]);
+      if(row&&row.account_id!==s.account_id)return unavailable();
+      const version=Number(s.subscription_version);
+      await tx.query('UPDATE store_subscriptions SET active=0 WHERE id=$1 AND account_id=$2 AND version=$3',
+        [s.subscription_id,s.account_id,version]);
+      await tx.query('DELETE FROM download_tickets WHERE subscription_id=$1 AND account_id=$2 AND subscription_version=$3',
+        [s.subscription_id,s.account_id,version]);
+      // Keep the typed v2 issuance receipts as settlement evidence. Serving
+      // them still requires the current, active subscription and exact version.
+    } else if (event.kind === 'operator-capability-retired') {
+      const [row]=await tx.query<{account_id:string;capability:string}>(
+        'SELECT account_id,capability FROM operator_capability_grants WHERE id=$1',[s.grant_id]);
+      if(row&&(row.account_id!==s.account_id||row.capability!==s.capability))return unavailable();
+      await tx.query(`WITH retired AS(
+        UPDATE operator_capability_grants SET revoked_at=greatest(created_at,$1)
+        WHERE id=$2 AND account_id=$3 AND capability=$4 AND revoked_at IS NULL RETURNING account_id
+      ) INSERT INTO operator_access_versions(account_id,version)
+        SELECT account_id,1 FROM retired ON CONFLICT(account_id) DO UPDATE SET version=operator_access_versions.version+1`,
+        [recorded_at,s.grant_id,s.account_id,s.capability]);
     } else if (event.kind === 'privacy-export-grant-retired') {
       const [row]=await tx.query<{subject_id:string;request_id:string;session_id:string}>(
         'SELECT subject_id,request_id,session_id FROM privacy_export_grants WHERE id=$1',[s.grant_id]);

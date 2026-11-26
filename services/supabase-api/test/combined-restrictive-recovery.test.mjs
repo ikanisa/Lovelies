@@ -396,3 +396,54 @@ test('a missing publication cannot silently clear a legacy-only export pointer',
   assert.deepEqual(await facts(f),[]);
   assert.equal((await privateRows(f.h,'SELECT export_key FROM lovelies_private.privacy_requests'))[0].export_key,'synthetic/legacy');
 });
+
+test('retiring an old store entitlement version removes its legacy ticket but keeps the newer version active',async t=>{
+  const sub=randomUUID(),oldTicket=randomUUID(),newTicket=randomUUID();
+  const f=await combined(t,{sessions:true,sharing:true,beforeBridge: f=>asBackend(f.h.engine,async()=>{
+    await f.h.engine.query(`INSERT INTO lovelies_private.store_subscriptions
+      (id,account_id,provider,app_identity,original_id,product_id,billing_environment,active,starts_at,expires_at,observed_at,transaction_id,version)
+      VALUES($1,$2,'apple','fixture','fixture','fixture','sandbox',1,10,10000,10,'fixture',2)`,[sub,f.target]);
+    await f.h.engine.query(`INSERT INTO lovelies_private.download_tickets
+      (id,account_id,session_id,asset_id,asset_version,source_checksum,subscription_id,subscription_version,expires_at,created_at)
+      VALUES($1,$3,$4,$5,'v1','fixture',$6,1,10000,10),($2,$3,$4,$5,'v1','fixture',$6,2,10000,20)`,
+      [oldTicket,newTicket,f.target,f.session,f.asset,sub]);
+  })});
+  const scope={account_id:f.target,subscription_id:sub,subscription_version:'1'};
+  await prepare(f,[event('store-entitlement-retired',scope)]);
+  await f.db.all('SELECT id FROM accounts');
+  const subs=()=>privateRows(f.h,'SELECT active,version FROM lovelies_private.store_subscriptions');
+  assert.deepEqual(await subs(),[{active:1,version:2}]);
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.download_tickets'),[{id:newTicket}]);
+  const op=intent([event('store-entitlement-retired',{...scope,subscription_version:'2'})]);
+  await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected:(await f.journal.control()).marker,...op});
+  await f.db.all('SELECT id FROM accounts');
+  assert.deepEqual(await subs(),[{active:0,version:2}]);
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.download_tickets'),[]);
+  assert.equal((await f.journal.lookup(op.operation_id)).status,'recovered');
+});
+
+test('operator capability recovery retires the exact grant, advances its access version once and preserves other grants',async t=>{
+  const f=await combined(t,{sharing:true}),grant=randomUUID(),otherGrant=randomUUID();
+  await f.db.transaction(async()=>{
+    await f.db.run(`INSERT INTO operator_capability_grants(id,account_id,capability,granted_by,operation_key,created_at,expires_at)
+      VALUES(?,?,'privacy.read',?,'fixture',10,10000),(?,?,'retention.manage',?,'fixture',20,10000)`,
+      grant,f.target,f.recipient,otherGrant,f.target,f.recipient);
+    await f.db.run('INSERT INTO operator_access_versions(account_id,version) VALUES(?,5)',f.target);
+  });
+  f.marker=(await f.journal.control()).marker;
+  const scope={account_id:f.target,capability:'privacy.read',grant_id:grant};
+  await prepare(f,[event('operator-capability-retired',scope)]);
+  await f.db.all('SELECT id FROM accounts');
+  const versions=()=>privateRows(f.h,'SELECT version FROM lovelies_private.operator_access_versions');
+  const grants=()=>privateRows(f.h,'SELECT capability,revoked_at,revoked_by FROM lovelies_private.operator_capability_grants ORDER BY created_at');
+  assert.deepEqual(await versions(),[{version:6}]);
+  const rows=await grants();
+  assert.ok(Number(rows[0].revoked_at)>0);
+  assert.equal(rows[0].revoked_by,null);
+  assert.deepEqual(rows[1],{capability:'retention.manage',revoked_at:null,revoked_by:null});
+  const op=intent([event('operator-capability-retired',scope)]);
+  await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected:(await f.journal.control()).marker,...op});
+  await f.db.all('SELECT id FROM accounts');
+  assert.deepEqual(await versions(),[{version:6}]);
+  assert.deepEqual(await grants(),rows);
+});

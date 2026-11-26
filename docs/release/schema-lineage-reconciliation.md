@@ -103,7 +103,11 @@ matching snapshot from resuming. It disables the flat request's access only
 when it still points to the retired publication; other publications and
 grants are preserved. An unattributed legacy pointer remains fenced instead
 of being treated as retired. Replay does not delete private objects, treat
-cleanup as verified, or rerun the original export callback.
+cleanup as verified, or rerun the original export callback. An operator
+revocation retires the exact capability grant and updates its access
+version only on an actual transition. Store recovery disables only the
+named entitlement version and removes its corresponding legacy tickets;
+it preserves newer authority and typed download receipts as evidence.
 Paged recovery is limited to 256 receipts and verifies the complete manifest
 and cursor before any replay. Unsupported restrictions,
 a mismatched witness, or an ambiguous typed download stays fenced; other
