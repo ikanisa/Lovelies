@@ -146,3 +146,19 @@ PostgreSQL lineage independently qualifies narrowly granted boolean
 predicates and rejects direct Auth table and column access. Readiness
 checks use an invalid sentinel, not any real Auth identity. Neither the
 existing API runtime nor the deployed Auth configuration was changed.
+
+The opt-in synthetic custody lane now persists an anonymous signup reservation
+before dispatch, never redispatches an ambiguous account signup under the same
+or a new attempt, and binds the encrypted provider result to the account,
+provider session and exact database incarnation. A current local anonymous
+session must be created/bound atomically. The final commit guard leaves a
+pending restore plan, rather than reporting a successful binding, if local or
+provider authority is no longer current. A provider identity alone does not
+upgrade app authorization.
+
+This is not hooked to HTTP routes. A database reservation by itself is not an
+independent proof after restore to a point before it existed. Before enabling
+dispatch outside qualification, add independent operation evidence for first
+signup and credential rotation, qualify orphan cleanup and ambiguous provider
+outcomes, and integrate the exact face-upgrade and refresh flows without adding
+OTP or liveness. The existing v15 serving path is unchanged.
