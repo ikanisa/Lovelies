@@ -1,4 +1,4 @@
-import { assertRefreshActor, insertPreparedSession, prepareSession } from './auth.ts';
+import { authenticate, assertRefreshActor, insertPreparedSession, prepareSession } from './auth.ts';
 import { ApiError, digest, jsonBody, ok, stable, type AppContext } from './types.ts';
 
 export type CandidateAuth={
@@ -7,6 +7,7 @@ export type CandidateAuth={
   bindAnonymousSession?(binding:string,account:string,session:string):Promise<void>;
   prepareAnonymousRefresh?(account:string,predecessor:string,attempt:string):Promise<string>;
   bindAnonymousRefresh?(binding:string,account:string,predecessor:string,successor:string):Promise<void>;
+  retireAnonymousSession?(account:string,session:string,operationID:string):Promise<void>;
 };
 const encoder=new TextEncoder();
 const retry=()=>new ApiError(503,'managed_auth_signup_outcome_unresolved');
@@ -97,4 +98,17 @@ export async function qualifyAnonymousRefresh(request:Request,ctx:AppContext,cus
     await custody.assertAnonymousSession(actor.accountId,prepared.id);
     return ok(prepared.credentials);
   }catch{throw refreshUnresolved();}
+}
+
+
+/** Test-only terminal boundary: the token identifies the session; request
+ * bodies cannot substitute another identity. It never returns credentials. */
+export async function qualifyAnonymousLogout(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
+  if(ctx.env.APP_ENV!=='test'||!custody.retireAnonymousSession)throw new ApiError(503,'combined_route_unqualified');
+  if(request.body!==null)throw new ApiError(400,'managed_auth_logout_input_invalid');
+  const actor=await authenticate(request,ctx);
+  if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');
+  const operation=await stableID(ctx,'logout-operation',stable({account:actor.accountId,session:actor.sessionId}));
+  await custody.retireAnonymousSession(actor.accountId,actor.sessionId,operation);
+  return ok({status:'logged_out'});
 }

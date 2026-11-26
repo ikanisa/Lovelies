@@ -404,3 +404,32 @@ for(const loseReply of [false,true]){
     await assert.rejects(custody.assertAnonymousSession(f.account,f.session),{code:'managed_auth_session_invalid'});
   });
 }
+
+test('test-only logout endpoint binds the signed app session and ignores no substituted account or session',async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  let calls=0;
+  const provider={...f.config.provider,signOut:async access=>{
+    calls++;
+    assert.equal(access,f.tokens.access_token);
+    await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1 AND user_id=$2',[f.tokens.session_id,f.tokens.user_id]);
+  }};
+  const custody=await createSyntheticManagedAuthCustody({...f.config,provider});
+  const edge=createCombinedQualificationHandler(createApp(f.db,f.context.env,f.config.now),custody);
+  const signup=await signupHTTP(f,custody).create({operation_key:randomUUID()});
+  assert.equal(signup.status,201);
+  const token=(await signup.json()).access_token,sibling=randomUUID();
+  await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[sibling,f.tokens.user_id]);
+  const logout=(credential,body)=>edge(new Request('https://fixture.invalid/auth/logout',
+    {method:'POST',headers:credential?{authorization:'Bearer '+credential}:{},body}));
+  assert.equal((await logout(undefined)).status,401);
+  assert.equal((await logout(token,JSON.stringify({session_id:sibling}))).status,400);
+  assert.equal(calls,0);
+  const success=await logout(token);
+  assert.equal(success.status,200);
+  assert.deepEqual(await success.json(),{status:'logged_out'});
+  assert.equal(success.headers.get('cache-control'),'no-store, private');
+  assert.equal((await logout(token)).status,401);
+  assert.equal((await signupHTTP(f,custody).read(token)).status,401);
+  assert.equal(calls,1);
+  assert.equal(Number((await f.h.engine.query('SELECT count(*) AS n FROM auth.sessions WHERE id=$1',[sibling])).rows[0].n),1);
+});

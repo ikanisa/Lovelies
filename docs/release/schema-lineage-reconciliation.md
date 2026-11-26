@@ -276,3 +276,34 @@ for reconciliation and never reopens local access or dispatches again. The
 synthetic provider fixture confirms a sibling session survives both cases.
 This does not qualify hosted GoTrue, identity deletion, or automated orphan
 cleanup.
+
+The synthetic HTTP lane now also qualifies `POST /auth/logout`. It takes no
+body, uses the signed app session and derives a terminal operation ID from
+that exact account/session. It rejects requests with caller-supplied
+identifiers and never returns a provider token. The ordinary v15 route is
+unchanged. Deployment is not enabled by this change.
+
+## Cutover hold and order
+
+The rechecked hosted catalogue still has seven recorded migrations, v13,
+zero Edge Functions, no installed restore-control marker, and no database
+cron catalogue. Do not point existing mobile clients at the test handler.
+The staged SQL is technically rehearsed, but the serving entrypoint will
+reject v21 and the qualifying handler does not serve the signed-selfie or
+product routes. The deploy requirement is therefore not fulfilled by the
+database alone. It is not waiting on another grant of permission.
+
+1. Qualify an actual serving v21 build through managed refresh/recovery,
+   signed enrollment and login, and authorized media, privacy, operator and
+   job journeys using pinned policy/model and provider versions.
+2. Verify the independent journal, isolated restore of the selected project
+   backup, exact marker installation procedure and authenticated scheduling.
+3. Refresh hosted ledger, recovery point and deployed/client bindings
+   immediately before cutover. Keep the original seven entries. Apply the
+   two tracked main migrations and one approved v21 bundle under the
+   tested new-runtime and restore sequence. Verify ledger once, never
+   repeat an uncertain provider action or repair the history on assumption.
+4. Verify authenticated Edge, Storage and jobs against that exact release
+   and representative configured Android/iOS. Stop on mismatch; roll back
+   serving or forward repair without broad credential changes or resetting
+   the hosted database.
