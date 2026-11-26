@@ -1,4 +1,6 @@
 import type { ManagedAuthProvider, ManagedTokens } from './managed-auth-provider.ts';
+import type { RestoreJournalClient } from './restore-journal.ts';
+import { claimManagedSignup } from './managed-auth-signup-fence.ts';
 import { ApiError, digest, stable, uuid, type Database } from './types.ts';
 
 type Scope = { id: string; account_id: string; incarnation_id: string; auth_user_id: string; auth_session_id: string };
@@ -9,7 +11,7 @@ type Row = {
 };
 type Config = Readonly<{
   environment: 'test'; db: Database; now: () => number;
-  provider: Pick<ManagedAuthProvider,'signUp'>; key: string; signingSecrets?: readonly string[];
+  provider: Pick<ManagedAuthProvider,'signUp'>; journal: RestoreJournalClient; key: string; signingSecrets?: readonly string[];
 }>;
 const fail = (code = 'managed_auth_custody_unavailable'): never => { throw new ApiError(503,code); };
 const encoder = new TextEncoder();
@@ -66,17 +68,17 @@ async function verifySeal(key: CryptoKey, row: Row): Promise<void> {
   }catch{return fail('managed_auth_credential_invalid');}
   finally{plain?.fill(0);cipher.fill(0);iv.fill(0);}
 }
-async function lineage(db: Database): Promise<string> {
-  const row=await db.one<{incarnation_id:string}>('SELECT incarnation_id FROM restore_control WHERE singleton=1');
-  return row?.incarnation_id??fail();
+async function databaseLineage(db: Database) {
+  return await db.one<{database_id:string;incarnation_id:string}>('SELECT database_id,incarnation_id FROM restore_control WHERE singleton=1')??fail();
 }
+const lineage=async (db:Database)=>(await databaseLineage(db)).incarnation_id;
 async function present(db: Database,row: Row,instant: number): Promise<boolean> {
   return !!row.auth_user_id&&!!row.auth_session_id&&
     (await db.one<{current:boolean}>('SELECT managed_auth_session_current(?,?,?) AS current',row.auth_user_id,row.auth_session_id,instant))?.current===true;
 }
 
-/** Internal opt-in qualification lane. No production route can invoke signup
- * until the independent restore journal binds the reservation across restores. */
+/** Internal opt-in qualification lane. An independent journal remembers
+ * non-idempotent dispatch even if the SQL reservation row is later lost. */
 export async function createSyntheticManagedAuthCustody(config: Config) {
   if(config.environment!=='test')return fail('managed_auth_qualification_only');
   const {db,now,provider}=config,key=await importKey(config.key,config.signingSecrets??[]);
@@ -101,16 +103,24 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
           AND state<>'retired' LIMIT 1`,account))return fail('managed_auth_signup_already_reserved');
         const owner=await db.one<{identity_state:string;disabled_at:number|null}>('SELECT identity_state,disabled_at FROM accounts WHERE id=?',account);
         if(owner&&(owner.identity_state!=='anonymous'||owner.disabled_at!==null))return fail('managed_auth_account_unavailable');
-        const id=crypto.randomUUID(),incarnation_id=await lineage(db),at=now();
+        const id=crypto.randomUUID(),{database_id,incarnation_id}=await databaseLineage(db),at=now();
         await db.run(`INSERT INTO managed_auth_bindings(id,account_id,incarnation_id,operation,state,
           creation_marker,created_at,updated_at,retire_after) VALUES(?,?,?,'signup','creating',?,?,?,?)`,id,account,incarnation_id,marker,at,at,at+60000);
-        return {id,incarnation_id};
+        return {id,database_id,incarnation_id};
       });
       if(selection.existing)return db.read(()=>prepareRow(selection.existing,account));
-      const {id,incarnation_id}=selection;
+      const {id,database_id,incarnation_id}=selection;
       try{
         // The reservation has committed before the provider can receive anything.
         db.requireTransactionBoundary();
+        await claimManagedSignup(config.journal,{database_id,incarnation_id},account,marker);
+        await db.read(async()=>{
+          const current=await read(id);
+          const live=await databaseLineage(db);
+          if(!current||current.state!=='creating'||current.retire_after<=now()||
+            live.database_id!==database_id||live.incarnation_id!==incarnation_id)
+            return fail('managed_auth_preparation_unavailable');
+        });
         const tokens=validated(await provider.signUp(marker));
         const encrypted=await seal(key,{id,account_id:account,incarnation_id,auth_user_id:tokens.user_id,auth_session_id:tokens.session_id},tokens);
         await db.transaction(async()=>{

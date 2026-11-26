@@ -19,7 +19,11 @@ export function validateEffect(value){
   if(!exact(value.target,['bucket','object_key','owner_id'])||!uuid(value.target.owner_id)||!['PHOTOS','QUARANTINE','PRIVACY_EXPORTS'].includes(value.target.bucket)||
     typeof value.target.object_key!=='string'||value.target.object_key.length>1024||!/^[A-Za-z0-9_./-]+$/.test(value.target.object_key)||
     value.target.object_key.split('/').some(x=>!x||x==='.'||x==='..'))fail(400,'effect_invalid');
- }else if(!exact(value.target,['service','method','path'])||!['inference','push','store'].includes(value.target.service)||
+ }else if(!exact(value.target,['service','method','path']))fail(400,'effect_invalid');
+ else if(value.target.service==='managed-auth'){
+  // The signup fence is an opaque intent, not a log of credential traffic.
+  if(value.target.method!=='POST'||value.target.path!=='/auth/v1/signup'||value.byte_size!==0)fail(400,'effect_invalid');
+ }else if(!['inference','push','store'].includes(value.target.service)||
     !['POST','PUT','PATCH','DELETE'].includes(value.target.method)||typeof value.target.path!=='string'||value.target.path.length>512||
     !value.target.path.startsWith('/')||/[?#\x00-\x20]/.test(value.target.path))fail(400,'effect_invalid');
  return {...value,expected,target:{...value.target}};

@@ -162,3 +162,12 @@ dispatch outside qualification, add independent operation evidence for first
 signup and credential rotation, qualify orphan cleanup and ambiguous provider
 outcomes, and integrate the exact face-upgrade and refresh flows without adding
 OTP or liveness. The existing v15 serving path is unchanged.
+
+First signup now uses an independent dispatch receipt, keyed to the account
+rather than the SQL reservation or request key. Restoring SQL without the
+reservation, or losing the dispatch acknowledgement, cannot grant another
+dispatch. Journal records hold opaque commitments only; the credential bytes
+remain in encrypted SQL custody. The fixture models reservation loss while
+leaving the journal intact; it does not certify a hosted restore or provider
+retirement. Refresh rotation, final external disposition/orphan cleanup, and
+application-route wiring are still gated.

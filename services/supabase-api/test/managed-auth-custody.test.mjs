@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { fixture, seedAccount, privateRows, intent } from './restore-database-fixture.mjs';
 import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.ts';
+import { managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
 
 async function setup(t,{timeout=false}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
@@ -15,7 +16,7 @@ async function setup(t,{timeout=false}={}){
   const tokens={user_id:randomUUID(),session_id:randomUUID(),access_token:'sample-volatile-access',
     refresh_token:'sample-volatile-refresh',expires_at:now+180000};
   const bindings=()=>privateRows(f.h,'SELECT * FROM lovelies_private.managed_auth_bindings');
-  const config={db:f.db,environment:'test',now:()=>clock.at,key:Buffer.alloc(32,2).toString('base64url'),provider:{
+  const config={db:f.db,journal:f.journal,environment:'test',now:()=>clock.at,key:Buffer.alloc(32,2).toString('base64url'),provider:{
     async signUp(marker){
       calls++;
       assert.equal((await bindings())[0].creation_marker,marker);
@@ -93,4 +94,35 @@ test('expired or foreign-incarnation material cannot be reused with the same att
   f.clock.at+=60001;
   await assert.rejects(f.custody.prepareAnonymousSignup(f.account,f.attempt),{code:'managed_auth_preparation_unavailable'});
   assert.equal(f.calls(),1);
+});
+
+test('independent journal prevents redispatch when SQL no longer contains the original signup reservation',async t=>{
+  const f=await setup(t,{timeout:true});
+  await assert.rejects(f.custody.prepareAnonymousSignup(f.account,f.attempt),{code:'managed_auth_result_unresolved'});
+  const effect=await (await f.rawJournal('/v1/effects/'+await managedSignupEffectID(f.account))).json();
+  assert.equal(effect.effect.status,'dispatching');
+  assert.deepEqual(effect.effect.descriptor.target,{service:'managed-auth',method:'POST',path:'/auth/v1/signup'});
+  const [row]=await f.bindings(),external=JSON.stringify(effect);
+  for(const privateValue of [f.account,row.creation_marker,f.tokens.access_token,f.tokens.refresh_token,f.tokens.user_id])
+    assert(!external.includes(privateValue),'the external journal must not contain signup data or credentials');
+  // Model the subset of a database restore that loses the SQL reservation;
+  // leave the independent journal untouched.
+  await f.db.transaction(()=>f.db.run('DELETE FROM managed_auth_bindings WHERE id=?',row.id));
+  assert.deepEqual(await f.bindings(),[]);
+  await assert.rejects(f.custody.prepareAnonymousSignup(f.account,randomUUID()),{code:'managed_auth_result_unresolved'});
+  assert.equal(f.calls(),1);
+  assert.equal((await f.bindings())[0].state,'ambiguous');
+});
+
+test('a stored dispatch whose acknowledgement is lost never reaches the provider and cannot be retried',async t=>{
+  const f=await setup(t);
+  const id=await managedSignupEffectID(f.account);
+  f.faults.reply={path:'/v1/effects/'+id+'/dispatch',stage:'after'};
+  await assert.rejects(f.custody.prepareAnonymousSignup(f.account,f.attempt),{code:'managed_auth_result_unresolved'});
+  assert.equal(f.calls(),0);
+  const response=await f.rawJournal('/v1/effects/'+id);
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).effect.status,'dispatching');
+  await assert.rejects(f.custody.prepareAnonymousSignup(f.account,f.attempt),{code:'managed_auth_preparation_unavailable'});
+  assert.equal(f.calls(),0);
 });
