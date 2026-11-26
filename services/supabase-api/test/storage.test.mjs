@@ -115,3 +115,43 @@ test('Storage mismatched get preserves its error when response cancellation reje
  await assert.rejects(instance.get('owned/synthetic'),error=>error.status===409&&error.code==='private_object_changed');
  assert.equal(fetchCount,2);assert.equal(cancelCount,1);
 });
+
+test('privacy-export manifest and binary chunk round-trip through the private Storage adapter',async()=>{
+ const base='/storage/v1/object/',bucketId='lovelies-privacy-exports';
+ const mime=new Set(['application/json','application/octet-stream']);
+ const objects=new Map();
+ const fixture=new SupabasePrivateBucket('http://127.0.0.1:54321','sb_secret_owned_fixture',bucketId,async(url,init={})=>{
+  const pathname=new URL(url).pathname,headers=new Headers(init.headers);
+  if(init.method==='POST'){
+   const prefix=base+bucketId+'/';assert(pathname.startsWith(prefix));
+   const key=pathname.slice(prefix.length),contentType=headers.get('content-type');
+   assert(mime.has(contentType));assert.equal(headers.get('x-upsert'),'false');assert.equal(headers.get('cache-control'),'no-store');
+   assert(!objects.has(key),'fixture must not overwrite an existing object');
+   const bytes=new Uint8Array(init.body);
+   assert(bytes.byteLength<=20*1024*1024);
+   objects.set(key,{bytes,contentType,metadata:JSON.parse(atob(headers.get('x-metadata'))),etag:'fixture-'+key});
+   return Response.json({Key:bucketId+'/'+key});
+  }
+  const info=base+'info/'+bucketId+'/',read=base+'authenticated/'+bucketId+'/';
+  if(pathname.startsWith(info)){
+   const stored=objects.get(pathname.slice(info.length));assert(stored);
+   return Response.json({size:stored.bytes.byteLength,etag:stored.etag,content_type:stored.contentType,user_metadata:stored.metadata});
+  }
+  assert(pathname.startsWith(read),'objects must be read using the authenticated path');
+  const stored=objects.get(pathname.slice(read.length));assert(stored);
+  return new Response(stored.bytes,{headers:{etag:'"'+stored.etag+'"','content-type':stored.contentType}});
+ });
+ const digest=async bytes=>Buffer.from(await crypto.subtle.digest('SHA-256',bytes)).toString('hex');
+ const chunk=new Uint8Array([0,255,31,128,0,5]);
+ const manifest=new TextEncoder().encode(JSON.stringify({sha256:await digest(chunk),bytes:chunk.length}));
+ for(const [key,bytes,contentType] of [['fixture.json',manifest,'application/json'],['fixture.part',chunk,'application/octet-stream']]){
+  const sha256=await digest(bytes);
+  await fixture.put(key,bytes,{httpMetadata:{contentType},customMetadata:{sha256}});
+  const retrieved=await fixture.get(key);assert(retrieved);
+  assert.equal(retrieved.size,bytes.byteLength);
+  assert.equal(retrieved.httpMetadata.contentType,contentType);
+  assert.equal(retrieved.customMetadata.sha256,sha256);
+  assert.equal(await digest(await retrieved.arrayBuffer()),sha256);
+ }
+ assert.equal(objects.size,2);
+});

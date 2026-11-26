@@ -42,3 +42,29 @@ import or delete unknown/test data on that basis.
 Launch/monitoring owners, observation duration, backup schedule/restore rehearsal,
 alert destinations and final rollout percentage are operating inputs still to
 confirm. No old repository, service or secret has been removed by this package.
+
+## Supabase recovery and gateway cutover evidence
+
+Keep the database snapshot timestamp separate from live configuration readback.
+The 26 November 2026 physical backup completed at 20:31:54 UTC, before the
+privacy-export bucket update at 20:57 UTC. Do not infer that the backup contains
+the updated bucket configuration or recovers Storage object bytes. Record the
+three private bucket definitions and reconcile them separately on restoration.
+For privacy exports verify exactly `application/json` and
+`application/octet-stream`, the 20 MiB cap, and privacy; then verify a synthetic
+manifest and binary chunk by retrieved size and digest on the qualified target.
+Local mocked Storage transport tests do not certify hosted Storage.
+
+Before a restore, review snapshot-side scheduled jobs, triggers and outbound
+integrations. Keep side effects disabled or isolated, and verify the independent
+journal identity and restore fence before permitting serving. A live catalog
+without a cron table is not evidence that an older snapshot or external
+scheduler cannot dispatch. A hosted clone that creates a billable project is
+not part of the no-cost rehearsal.
+
+For the exact deployed artifact verify the `lovelies-api` gateway setting
+`verify_jwt=false` and prove on an actual protected route that a current
+Lovelies-signed session succeeds while unsigned and retired sessions are denied.
+The gateway setting alone is not proof of enforcement. The synthetic v21
+handler is not the currently serving Edge constructor; record the precise
+entrypoint and schema pairing before any migration is admitted.
