@@ -13,15 +13,22 @@ as well as the version before health or application routes can succeed.
 migration byte against its SHA-256. Both commits must be available locally
 (the draft is GitHub PR #1). The test does not write either Git ref.
 
-It rehearses three cases on new synthetic databases: fresh (main chain followed
-by a renumbered draft bridge), upgrade from main v15 (draft as v16–v21), and
-upgrade from draft v19 (main as v20–v21). The upgrades preserve synthetic
-account/audience records and produce equivalent catalogs for covered tables,
-columns (ignoring physical column order), constraints, functions, triggers,
+It rehearses fresh installation (main chain followed by a renumbered draft
+bridge), historical hosted-style v8 and v12 upgrades, an upgrade from main v15
+(draft as v16–v21), and an upgrade from draft v19 (main as v20–v21). The upgrades
+preserve synthetic account records, retain existing audience data where present,
+and do not invent audience data for v8 accounts. They produce equivalent catalogs
+for covered tables, columns (ignoring physical column order), constraints, functions, triggers,
 indexes, policies and ACLs. Tests also verify forced RLS, client denial and the
 managed-auth lookup against a minimal synthetic Auth catalog. The default
 PGlite lane has no advisory locks; use the existing disposable PostgreSQL
 harness for the exact SQL and separate lock/concurrency tests.
+
+The v8/v12 lanes model recorded historical schema states, not the current
+hosted project or its migration ledger. The October 23 v8 changes were applied
+through SQL Editor; October 26 records a later v12 catalog check. Read back
+actual target identity, catalog and CLI ledger separately before any hosted
+apply. Do not use the synthetic rehearsal as grounds to repair that ledger.
 
 The active SQL directory and runtime schema version remain unchanged. The
 bridge is rehearsal-only: its two orders have different version histories
@@ -94,3 +101,9 @@ journal before persisting its marker.
 The active v15 API gate is unchanged. This checkpoint qualifies the
 transaction adapter against the combined schema; it does not enable the
 full combined API, qualify every restriction kind, or publish a migration.
+
+Store release follow-up: qualify the final signed app against the saved draft
+listing, privacy disclosures and public deletion flow. Do not carry over an
+on-device-only or no-upload claim if the released app uses backend assistance
+or selected-photo import, or direct users to phone-number sign-in if the
+release does not use it. Retain and verify the subscription terms/EULA link.

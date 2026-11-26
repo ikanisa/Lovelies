@@ -145,33 +145,40 @@ test('unmodified competing migration fails closed; no partial schema/version adv
     assert.equal((await engine.query("SELECT to_regclass('lovelies_private.privacy_export_deliveries') IS NULL absent")).rows[0].absent, true);
   }));
 
-test('fresh rehearsal and upgrades from main v15 and draft v19 converge on the same protected catalog', async () => {
+test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v19 converge', async () => {
   const fresh = await withEngine(async (engine, realDatabase) => {
     await apply(engine, [...lineages.common, ...lineages.main.original, ...lineages.main.bridge], realDatabase);
     assert.equal(await version(engine), 21);
     return inspect(engine);
   });
 
-  for (const [name, lane] of Object.entries({ main: lineages.main, candidate: lineages.candidate })) {
+  const historical = (version, count) => ({
+    prefix: lineages.common.slice(0,count), original: [], version,
+    bridge: [...lineages.common.slice(count), ...lineages.main.original, ...lineages.main.bridge],
+  });
+  const lanes = { 'historical-v8': historical(8,2), 'historical-v12': historical(12,6),
+    main: lineages.main, candidate: lineages.candidate };
+  for (const [name, lane] of Object.entries(lanes)) {
     const upgraded = await withEngine(async (engine, realDatabase) => {
-      await apply(engine, [...lineages.common, ...lane.original], realDatabase);
+      await apply(engine, [...(lane.prefix??lineages.common), ...lane.original], realDatabase);
       assert.equal(await version(engine), lane.version);
       await engine.exec(`
         SET ROLE lovelies_api;
         INSERT INTO lovelies_private.accounts (id,name) VALUES ('fixture-account','synthetic');
-        INSERT INTO lovelies_private.account_audience (account_id,age_band,status,version,declared_at,policy_version)
-          VALUES ('fixture-account','18_plus','eligible',1,1000,'fixture-policy');
+        ${lane.version>=9? `INSERT INTO lovelies_private.account_audience (account_id,age_band,status,version,declared_at,policy_version)
+          VALUES ('fixture-account','18_plus','eligible',1,1000,'fixture-policy');`:''}
         RESET ROLE;
       `);
       await apply(engine, lane.bridge, realDatabase);
       assert.equal(await version(engine), 21);
       const { rows: [audience] } = await engine.query(`
         SELECT a.name,d.age_band,d.status,d.decision_protocol,d.at_least_13
-          FROM lovelies_private.accounts a JOIN lovelies_private.account_audience d ON d.account_id=a.id
+          FROM lovelies_private.accounts a LEFT JOIN lovelies_private.account_audience d ON d.account_id=a.id
           WHERE a.id='fixture-account'
       `);
       assert.deepEqual(audience, {
-        name: 'synthetic', age_band: '18_plus', status: 'eligible', decision_protocol: 'legacy-v1', at_least_13: null,
+        name: 'synthetic', age_band: lane.version>=9?'18_plus':null, status: lane.version>=9?'eligible':null,
+        decision_protocol: lane.version>=9?'legacy-v1':null, at_least_13:null,
       });
       return inspect(engine);
     });
