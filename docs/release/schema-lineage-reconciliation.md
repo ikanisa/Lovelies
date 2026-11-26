@@ -109,3 +109,15 @@ listing, privacy disclosures and public deletion flow. Do not carry over an
 on-device-only or no-upload claim if the released app uses backend assistance
 or selected-photo import, or direct users to phone-number sign-in if the
 release does not use it. Retain and verify the subscription terms/EULA link.
+
+## Offline migration candidate export
+
+`node scripts/export-lovelies-offline-migration-plan.mjs main-v15` prints
+transaction-wrapped, checksum-addressed SQL for offline review. Supported lanes
+are `fresh`, `historical-v8`, `historical-v12`, `main-v15`, and `draft-v19`.
+The exporter never connects to a database. The candidates hold the existing
+writer lock, verify contiguous version history and distinguishing protected
+tables before changes, and verify the combined catalog markers before commit.
+These checks reject the competing v15 and drift in required access grants;
+they do not attest that a hosted catalog or CLI migration ledger is current.
+The candidates remain outside `supabase/migrations`.

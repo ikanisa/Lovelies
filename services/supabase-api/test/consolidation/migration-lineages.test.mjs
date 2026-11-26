@@ -4,6 +4,7 @@ import { databaseReadiness } from '../../src/schema-readiness.ts';
 import { PGlite } from '@electric-sql/pglite';
 import { isolatedPostgres } from '../postgres-harness.mjs';
 import { migrationLineages } from './migration-lineages.mjs';
+import { guardedMigrationPlan } from './guarded-migration-plan.mjs';
 
 const initial = `
   CREATE SCHEMA auth;
@@ -31,7 +32,8 @@ async function apply(engine, migrations, realDatabase) {
   await engine.exec('BEGIN');
   try {
     for (const { file, sql } of migrations) {
-      const source = realDatabase ? sql : sql.replaceAll('PERFORM pg_advisory_xact_lock(704536419730718193::bigint);', '');
+      const source = realDatabase ? sql : sql.replaceAll('PERFORM pg_advisory_xact_lock(704536419730718193::bigint);', '')
+        .replaceAll('SELECT pg_catalog.pg_advisory_xact_lock(704536419730718193::bigint);','');
       try { await engine.exec(source); }
       catch (cause) { throw Error(`${file}: ${cause.message}`, { cause }); }
     }
@@ -147,7 +149,8 @@ test('unmodified competing migration fails closed; no partial schema/version adv
 
 test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v19 converge', async () => {
   const fresh = await withEngine(async (engine, realDatabase) => {
-    await apply(engine, [...lineages.common, ...lineages.main.original, ...lineages.main.bridge], realDatabase);
+    const plan=guardedMigrationPlan('fresh');
+    await apply(engine, [{file:plan.lane,sql:plan.body}], realDatabase);
     assert.equal(await version(engine), 21);
     return inspect(engine);
   });
@@ -157,7 +160,7 @@ test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v1
     bridge: [...lineages.common.slice(count), ...lineages.main.original, ...lineages.main.bridge],
   });
   const lanes = { 'historical-v8': historical(8,2), 'historical-v12': historical(12,6),
-    main: lineages.main, candidate: lineages.candidate };
+    'main-v15': lineages.main, 'draft-v19': lineages.candidate };
   for (const [name, lane] of Object.entries(lanes)) {
     const upgraded = await withEngine(async (engine, realDatabase) => {
       await apply(engine, [...(lane.prefix??lineages.common), ...lane.original], realDatabase);
@@ -169,7 +172,8 @@ test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v1
           VALUES ('fixture-account','18_plus','eligible',1,1000,'fixture-policy');`:''}
         RESET ROLE;
       `);
-      await apply(engine, lane.bridge, realDatabase);
+      const plan=guardedMigrationPlan(name);
+      await apply(engine,[{file:plan.lane,sql:plan.body}],realDatabase);
       assert.equal(await version(engine), 21);
       const { rows: [audience] } = await engine.query(`
         SELECT a.name,d.age_band,d.status,d.decision_protocol,d.at_least_13
@@ -183,5 +187,22 @@ test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v1
       return inspect(engine);
     });
     assert.deepEqual(upgraded, fresh, `${name} must preserve the same catalog and boundaries as fresh`);
+  }
+});
+
+
+test('guarded candidate refuses the competing v15, missing history, and a public-table grant without changing the schema',async()=>{
+  const plan=guardedMigrationPlan('main-v15');
+  for(const condition of ['draft','gap','grant']){
+    await withEngine(async(engine,realDatabase)=>{
+      const history=condition==='draft'?lineages.candidate.original.slice(0,2):lineages.main.original;
+      await apply(engine,[...lineages.common,...history],realDatabase);
+      if(condition==='gap')await engine.exec('DELETE FROM lovelies_private.schema_versions WHERE version=8');
+      if(condition==='grant')await engine.exec('GRANT SELECT ON lovelies_private.download_v2_operations TO anon');
+      const before=(await engine.query(catalog)).rows;
+      await assert.rejects(apply(engine,[{file:plan.lane,sql:plan.body}],realDatabase),/lovelies_lineage_guard_failed/);
+      assert.equal(await version(engine),15);
+      assert.deepEqual((await engine.query(catalog)).rows,before);
+    });
   }
 });
