@@ -46,7 +46,7 @@ test('missing/relative/noncanonical paths and empty/oversize/invalidUTF8 files f
 
 test('broadmode private parents/files, leaf symlinks/hardlinks and directories are refused', async t => {
   const f = await fixture(t);
-  for (const mode of [0o644, 0o640, 0o400, 0o660, 0o4600]) {
+  for (const mode of [0o644, 0o640, 0o400, 0o660]) {
     await fs.chmod(f.filename, mode); await assert.rejects(privateProviderFile(f.filename), failure);
   }
   await fs.chmod(f.filename, 0o600);
@@ -59,6 +59,16 @@ test('broadmode private parents/files, leaf symlinks/hardlinks and directories a
   await fs.unlink(linked);
   const folder = path.join(f.directory, 'folder'); await fs.mkdir(folder, { mode: 0o700 });
   await assert.rejects(privateProviderFile(folder), failure);
+});
+
+test('special permission bits fail closed even on filesystems that strip setuid', async t => {
+  const f = await fixture(t), lstat = fs.lstat;
+  t.mock.method(fs, 'lstat', async function (name, options) {
+    const value = await lstat.call(this, name, options);
+    if (name === f.filename) value.mode |= 0o4000n;
+    return value;
+  });
+  await assert.rejects(privateProviderFile(f.filename), failure);
 });
 
 test('symlink ancestors and unsafe writable ancestors are refused before credential opening', async t => {

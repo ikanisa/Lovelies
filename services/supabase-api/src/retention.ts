@@ -481,7 +481,7 @@ async function verifiedRawRetirement(ctx: AppContext, item: ScheduleItem, asset:
     const prior = await ctx.db.verifiedRestoreOperation(operationID);
     const jobID = await restoreAllocationID(operationID, 'id_0');
     const event = {owner_id: item.owner_id, asset_id: item.asset_id, asset_version: item.source_version};
-    if (!prior || prior.status !== 'committed' || stable(prior.plan.allocations) !== stable({id_0: jobID}) || prior.plan.events.length !== 1 ||
+    if (!prior || prior.plan.version !== 1 || prior.status !== 'committed' || stable(prior.plan.allocations) !== stable({id_0: jobID}) || prior.plan.events.length !== 1 ||
         prior.plan.events[0].kind !== 'asset-retired' || stable(prior.plan.events[0].scope) !== stable(event)) return null;
     const job = await ctx.db.one<{subject_id:string; asset_id:string; object_version:string; kind:string; binding_json:string}>(
         'SELECT subject_id,asset_id,object_version,kind,binding_json FROM retention_jobs WHERE id=?', jobID);

@@ -31,7 +31,7 @@ export async function loadDownloadProof(sql:DownloadSql,keys:DownloadKeyConfigur
   return {evidence:e,seal};
 }
 export async function bindDownloadProof(operation:RestoreOperationRecord,proof:DownloadProof):Promise<void> {
-  if(!operation.plan.download)return downloadUnresolved();const d=await verifyDownloadDescriptor(operation.plan.download,operation.plan),e=proof.evidence;
+  if(operation.plan.version!==1||!operation.plan.download||operation.status==='recovered')return downloadUnresolved();const d=await verifyDownloadDescriptor(operation.plan.download,operation.plan),e=proof.evidence;
   if(e.operation_id!==operation.plan.operation_id||e.input_hash!==operation.plan.input_hash||e.ticket_id!==d.ticket_id||e.recorded_at!==JSON.parse(d.not_issued.evidence_json).recorded_at||
     stable(e.context)!==stable(d.context)||stable(e.expected)!==stable(operation.plan.expected)||
     proof.seal.receipt_hash!==(e.disposition==='issued'?d.issued_receipt_hash:d.not_issued.receipt_hash)||

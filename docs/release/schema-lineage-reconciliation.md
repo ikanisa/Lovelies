@@ -43,3 +43,30 @@ in the active migrations directory or run it against a running service.
    side wholesale. Run exact-commit native, Edge/private Storage and recovery
    tests before selecting any release candidate. Leave external providers and
    the hosted project unchanged during consolidation.
+
+## Restore-journal integration checkpoint
+
+The isolated integration branch combines the typed download protocol from main
+with the draft's manifest/recovery journal and private PostgreSQL custody.
+Typed settlement still requires the exact download receipt. A generic
+restricted-abort request cannot advance a pending typed checkpoint. Manifest
+records are distinguished from inline records at the API journal client, and
+an untyped historical recovery record is not download authorization.
+
+The synthetic standalone PostgreSQL rehearsal can run with an explicitly
+disposable loopback cluster, `TEST_DATABASE_URL`, and
+`LOVELIES_DISPOSABLE_PG_TEST=1`. The combined-schema custody test checks that a
+typed journal receipt written under the separate journal role before the
+application schema upgrade is unchanged afterwards, and verifies that the
+application role cannot read the journal table. The actual installed API
+baseline is still v15, guarded by its exact lineage. The combined schema is
+not an active migration or a serving target.
+
+The next backend integration must reconcile the database invocation fence and
+restore transaction, not just the journal client. Resolve how a committed SQL
+marker is distinguished from a restrictive replay receipt without rerunning a
+positive operation; require the original typed settlement proof (or keep the
+download fenced) across recovery; explicitly clear stale typed disposition
+fields when advancing an untyped marker. Qualify those cases with PostgreSQL
+transactions and injected lost-acknowledgement tests before enabling the
+combined runtime. Android and iOS changes are not part of this checkpoint.

@@ -42,3 +42,21 @@ test('legacy writer formed before a cutover cannot admit, prepare or acknowledge
   assert.deepEqual(f.storage.rows,before);
   assert.equal((await f.call('/v1/admission',{version:1,project_id:PROJECT_ID,marker})).status,200);
 });
+
+test('generic recovery replay cannot settle a typed download or advance its pending checkpoint',async()=>{
+  const f=await setup(),prepared=await f.call('/v1/download-operations/prepare',f.input);
+  assert.equal(prepared.status,200);
+  const op=prepared.value.operation, before=structuredClone(f.storage.rows);
+  const response=await f.call('/v1/operations/'+op.plan.operation_id+'/reconcile',{
+    version:1,project_id:PROJECT_ID,plan_hash:op.plan_hash,marker:op.plan.next,replayed:op.plan.next.cursor
+  });
+  assert.equal(response.status,409);
+  assert.equal(response.value.error,'typed_acknowledgement_required');
+  assert.deepEqual(f.storage.rows,before);
+  const terminal=await f.call('/v1/download-operations/'+op.plan.operation_id+'/settle',{
+    version:1,project_id:PROJECT_ID,plan_hash:op.plan_hash,marker:op.plan.next,disposition:'not_issued',
+    receipt_hash:f.input.download.not_issued.receipt_hash
+  });
+  assert.equal(terminal.status,200);
+  assert.equal(terminal.value.operation.disposition,'not_issued');
+});

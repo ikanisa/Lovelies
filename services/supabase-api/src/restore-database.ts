@@ -64,7 +64,7 @@ export class RestoreDatabaseFence implements DatabaseFence{
       const control=await this.journal.control();
       if(control.state!=='pending'||!control.pending_operation_id)return;
       const operation=await this.journal.lookup(control.pending_operation_id);
-      if(!operation?.plan.download)return;
+      if(!operation||operation.plan.version!==1||!operation.plan.download)return;
       if(operation.status!=='pending'||!equal(control.marker,operation.plan.expected))return unavailable();
       await verifyDownloadDescriptor(operation.plan.download,operation.plan);
       const current=await this.local(tx);
