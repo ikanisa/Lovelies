@@ -1,0 +1,70 @@
+{
+  "mainCommit": "cdeb9491ca6baf1356fdceb08ee1248adcdf8137",
+  "candidateCommit": "385de8659b737cbb383f184ce014d7dc165a2a1c",
+  "common": [
+    {
+      "file": "20261023162016_lovelies_private_core.sql",
+      "sha256": "ccd7d4b23b21bc65088fce436ade9019f0513e622140eb4e89c0048793bd9a6b"
+    },
+    {
+      "file": "20261023210000_refresh_delivery.sql",
+      "sha256": "96438cd659e8f767b8e3977127e2137d4acf40cd2532f1c7d2e094777f102969"
+    },
+    {
+      "file": "20261024170000_audience_retention.sql",
+      "sha256": "71d4779d5f351af867e43182d1562d8e2a4795fc2ce70ffb57ab2cfd76e88759"
+    },
+    {
+      "file": "20261024180000_inference_generation.sql",
+      "sha256": "747a033d8c14cac29421383a41ccd24ac7fed1b94f02313156d0c281bc3cb397"
+    },
+    {
+      "file": "20261024190000_retention_scan_cursors.sql",
+      "sha256": "114c3a1bde03c623bd481d6404d206a4142f5f47cfec467987d241aa5e8e1573"
+    },
+    {
+      "file": "20261026132612_restore_control.sql",
+      "sha256": "a3e0bec7a01bf1b99ec4f93fc9078417f78a2c808a83382a543fb23518fb324d"
+    },
+    {
+      "file": "20261026224211_lovelies_media_authority.sql",
+      "sha256": "31af919f8c4293126ec1dc30eb6feda85a4635c017a3f21102032d2e114c7056"
+    }
+  ],
+  "main": [
+    {
+      "file": "20261029190000_retention_schedule_saga.sql",
+      "sha256": "5da8d3c10e42b8847dd996d8d6aebe685f8844211f1b22a5f0fc2be7e1fdcf98"
+    },
+    {
+      "file": "20261029210000_download_issuance_v15.sql",
+      "sha256": "b98b23fc94c91bba6cdd792c4c91d4c5a10290a936f282ce0ec2d5e82d777511"
+    }
+  ],
+  "candidate": [
+    {
+      "file": "20261029120000_delivery_reliability.sql",
+      "sha256": "4c5d7aaebd37363844567b805d6b120091e79e67370e0128e73135e42f0aa436"
+    },
+    {
+      "file": "20261029130000_restore_recovery_protocol.sql",
+      "sha256": "4fcae03b2965ce95a408e7d7978d8243c6aa5588ccefa563fdfb474c55a877a3"
+    },
+    {
+      "file": "20261029140000_chunked_privacy_exports.sql",
+      "sha256": "86a8169ae586f9fe9f27fe52902f1601963d2650377c7f718d3fe73a654e927e"
+    },
+    {
+      "file": "20261029150000_operator_capabilities.sql",
+      "sha256": "298f83f662f7f368313a1e012c6315cb96799ba99ab81995b7f62f6eb58a1626"
+    },
+    {
+      "file": "20261101012732_audience_and_delivery_reconciliation.sql",
+      "sha256": "8f0e581d1a34dc15f120256cbd0ee883cb651212cc8adb53d024879f1ed76d27"
+    },
+    {
+      "file": "20261101013223_managed_auth_session_custody.sql",
+      "sha256": "8437319d90aa91e90287c5ec16d2976f470f337b0b9410c59ececec1c8831567"
+    }
+  ]
+}

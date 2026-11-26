@@ -21,6 +21,7 @@ import {mkdir,readFile,readdir,writeFile,lstat,realpath,rename,unlink} from 'nod
 import {join,resolve,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:net';
+import {fixtureMigrationNames} from '../services/supabase-api/test/schema-fixture.mjs';
 import {isolatedPostgres} from '../services/supabase-api/test/postgres-harness.mjs';
 import {createEngineeringFixtures} from '../services/supabase-api/test/openface-runtime.mjs';
 import {exactReadiness} from '../services/supabase-api/src/inference-contract.ts';
@@ -38,15 +39,7 @@ const PROCESSING='e5366532fe94660257f2228e59e5d6032fd35d45ee41733d82c84aee440a26
 const EXTERNAL_IMAGE_MANIFEST='d815c57f43cb4f1e26d624e68d8b5f43db5a76723e1c1de8d88a341273b68ffe';
 const BUCKETS=['lovelies-photos','lovelies-quarantine','lovelies-privacy-exports'];
 const FILE_LIMIT=20*1024*1024;
-const MIGRATIONS=[
-  '20261023162016_lovelies_private_core.sql','20261023210000_refresh_delivery.sql',
-  '20261024170000_audience_retention.sql','20261024180000_inference_generation.sql',
-  '20261024190000_retention_scan_cursors.sql',
-  '20261026132612_restore_control.sql',
-  '20261026224211_lovelies_media_authority.sql',
-  '20261029190000_retention_schedule_saga.sql',
-  '20261029210000_download_issuance_v15.sql',
-];
+const MIGRATIONS=fixtureMigrationNames();
 const JOURNAL_CA_TARGET='/run/lovelies-journal/ca.pem';
 const JOURNAL_ORIGIN='https://127.0.0.1:54324';
 // Pinned Edge v1.77.8 uses get_root_cert_store_provider() for fetch in user

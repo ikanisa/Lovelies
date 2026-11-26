@@ -9,7 +9,7 @@ async function rows(h){
   const tables=await h.db.all("SELECT tablename FROM pg_tables WHERE schemaname='lovelies_private' ORDER BY tablename");
   const hashes={};
   for(const {tablename} of tables){
-    assert.match(tablename,/^[a-z_]+$/);
+    assert.match(tablename,/^[a-z_][a-z_0-9]*$/);
     const records=await h.db.all(`SELECT to_jsonb(t) AS row FROM "${tablename}" t ORDER BY to_jsonb(t)::text`);
     hashes[tablename]=createHash('sha256').update(JSON.stringify(records)).digest('hex');
   }
@@ -17,7 +17,7 @@ async function rows(h){
   return hashes;
 }
 
-for(const version of [8,12,14,16,null])test(`database schema ${version??'missing'} gates existing and new requests without changing any private rows`,async()=>{
+for(const version of [8,12,14,16,21,null])test(`database schema ${version??'missing'} gates existing and new requests without changing any private rows`,async()=>{
   const h=await startHarness({consumeQueue:false});
   try{
     const guest=await h.anonymous({adult:true});
@@ -66,4 +66,24 @@ for(const version of [8,12,14,16,null])test(`database schema ${version??'missing
     await h.json('/me',{token:guest.access_token},401);
     assert.deepEqual(calls,[]);
   }finally{await h.close();}
+});
+
+test('schema v15 without the canonical download lineage is unavailable and cannot write', async () => {
+  const h = await startHarness({consumeQueue: false});
+  try {
+    const guest = await h.anonymous({adult: true});
+    await h.engine.exec('ALTER TABLE lovelies_private.download_v2_operations RENAME TO fixture_missing_download_protocol');
+    const before = await rows(h);
+    const status = await h.json('/health', {}, 503);
+    assert.equal(status.schema_version, 15);
+    assert.equal(status.database_ready, false);
+    assert.deepEqual(await h.json('/auth/anonymous', {body: {}}, 503), {error: {code: 'database_schema_not_ready'}});
+    assert.deepEqual(await h.json('/me', {token: guest.access_token}, 503), {error: {code: 'database_schema_not_ready'}});
+    assert.deepEqual(await rows(h), before);
+    await h.engine.exec('ALTER TABLE lovelies_private.fixture_missing_download_protocol RENAME TO download_v2_operations');
+    await h.json('/health');
+    await h.json('/me', {token: guest.access_token});
+  } finally {
+    await h.close();
+  }
 });

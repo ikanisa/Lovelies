@@ -25,7 +25,8 @@
     "push:check": "pnpm --filter @lovelies/push-provider check",
     "restore-journal:test": "pnpm --filter @lovelies/restore-journal test",
     "restore-journal:check": "pnpm --filter @lovelies/restore-journal check",
-    "restore-journal:build": "pnpm --filter @lovelies/restore-journal build"
+    "restore-journal:build": "pnpm --filter @lovelies/restore-journal build",
+    "backend:schema:rehearse": "node --experimental-transform-types --test services/supabase-api/test/consolidation/migration-lineages.test.mjs"
   },
   "devDependencies": {
     "fake-indexeddb": "6.2.6",

@@ -15,7 +15,7 @@ import { handleRetention } from './retention.ts';
 import { handleProcessing } from './processing.ts';
 import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
-import { currentSchemaVersion } from './schema.ts';
+import { databaseReadiness } from './schema-readiness.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
@@ -56,14 +56,9 @@ async function maintenanceAuthorized(request:Request,env:SupabaseEnv):Promise<bo
   const candidate=request.headers.get('authorization')??'';
   return (await digest(candidate))===(await digest('Bearer '+secret));
 }
-async function databaseVersion(ctx:AppContext):Promise<number|null>{
-  const row=await ctx.db.one<{version:number|null}>('SELECT MAX(version) version FROM schema_versions');
-  return row?.version??null;
-}
 async function requireCurrentDatabase(ctx:AppContext):Promise<void>{
-  // Check each request: a running isolate must also stop after schema drift.
-  // This guards version compatibility; it is not a restore-suppression ledger.
-  if(await databaseVersion(ctx)!==currentSchemaVersion)throw new ApiError(503,'database_schema_not_ready');
+  // Recheck on each request so running isolates stop serving after drift.
+  if(!(await databaseReadiness(ctx.db)).ready)throw new ApiError(503,'database_schema_not_ready');
 }
 export function normalizedRequest(request:Request):Request {
   const url=new URL(request.url);
@@ -98,7 +93,7 @@ export function createHandler(ctx:AppContext):(request:Request)=>Promise<Respons
           if(!origin)throw new ApiError(403,'origin_required');
           response=new Response(null,{status:204,headers:{'Access-Control-Allow-Methods':'GET,POST,PUT,PATCH,DELETE,OPTIONS','Access-Control-Allow-Headers':'Authorization,Content-Type,X-Lovelies-Download-Capability,X-Lovelies-Capture-SHA256,X-Lovelies-Device-Signature,X-Lovelies-Capture-Bytes,X-Lovelies-Chunk-SHA256','Access-Control-Max-Age':'600'}});
         }else if(request.method==='GET'&&(path==='/health'||path==='/ready')){
-          const version=await databaseVersion(ctx),ready=version===currentSchemaVersion;
+          const {version,ready}=await databaseReadiness(ctx.db);
           const missing=path==='/ready'?missingConfiguration(ctx.env):[];
           let inferenceReady:boolean|undefined;
           if(path==='/ready'){

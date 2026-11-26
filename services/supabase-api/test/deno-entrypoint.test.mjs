@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
-import fs from 'node:fs';
+import {applyFixtureMigrations} from './schema-fixture.mjs';
 import path from 'node:path';
 import {once} from 'node:events';
 import {isolatedPostgres} from './postgres-harness.mjs';
@@ -12,8 +12,7 @@ test('actual Deno Edge entrypoint uses PostgreSQL ALS and current anonymous/refr
  const local=await isolatedPostgres(process.env.TEST_DATABASE_URL),folder=path.resolve(import.meta.dirname,'../../../supabase/functions/lovelies-api');
  let reserve,child,closed,spawnError,failure,failed=false,journal;
  try{
- const migrations=fs.readdirSync(new URL('../../../supabase/migrations/',import.meta.url)).filter(x=>/_lovelies_private_core\.sql$|_refresh_delivery\.sql$|_audience_retention\.sql$|_inference_generation\.sql$|_retention_scan_cursors\.sql$|_restore_control\.sql$|_lovelies_media_authority\.sql$|_retention_schedule_saga\.sql$|_download_issuance_v15\.sql$/.test(x)).sort();
- for(const migration of migrations)await local.engine.exec(fs.readFileSync(new URL('../../../supabase/migrations/'+migration,import.meta.url),'utf8'));
+ await applyFixtureMigrations(local.engine);
  journal=await startRestoreJournalHTTPSFixture();
  const initial=await journal.bootstrap();
  await local.engine.exec('SET ROLE lovelies_api');
