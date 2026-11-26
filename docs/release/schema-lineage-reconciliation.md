@@ -204,3 +204,26 @@ files. It refuses a missing or altered v13 ticket authority constraint even
 if the version number matches. Release still needs backup/restore evidence,
 a ledger-compatible migration package and exact API/runtime configuration,
 including independent restore authority. No hosted changes were made.
+
+## Tracked CLI migration candidate
+
+The exact staged file is
+`supabase/operations/candidate-migrations/20261126203453_lovelies_combined_v21.sql`.
+It is intentionally outside the active migration directory. Regenerate or
+verify its bytes with `node scripts/stage-lovelies-tracked-migration.mjs --check`.
+It leaves the two existing main migrations at their original timestamps.
+After those are applied, it requires the exact nine preceding version/name
+pairs, consumes the six pinned and renumbered source files atomically, and
+leaves the CLI responsible for recording the new migration. No history repair
+is included. Actual CLI 2.84.2 on a disposable TLS PostgreSQL 17 instance
+qualified a seven-record v13 start, an idempotent re-run, an incorrect ledger
+prefix and rollback after a deliberately failed final statement.
+
+The hosted project has a completed physical database backup dated 26 November
+2026 at 20:31 UTC; PITR is disabled. A read-only inventory found no app accounts,
+managed Auth user rows or objects in the three Lovelies buckets at that time.
+That does not establish that the hosted backup bytes can be restored or verify
+external journal custody. A prior v13 synthetic PostgreSQL 17 reconstruction
+verified 69 private tables, but used a fixture journal. The combined runtime
+and Edge deployment remain separately gated. Do not advance the hosted schema
+only because the candidate or provider backup exists.
