@@ -2,7 +2,7 @@ import type { SqlConnection } from './database.ts';
 import type { RestoreEventReceipt } from './restore-journal.ts';
 import { ApiError, stable } from './types.ts';
 
-const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started']);
+const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started','global-retention-hold-started','asset-retention-hold-started']);
 const unavailable = (): never => { throw new ApiError(503, 'restore_reconciliation_required'); };
 
 /** Intentionally narrow: a plan containing any unsupported restriction leaves
@@ -74,6 +74,20 @@ export async function replayRestrictions(tx: SqlConnection, receipts: readonly R
         if(row.subject_id!==s.account_id||row.legal_hold===1&&row.restore_hold_episode_id!==s.hold_id)return unavailable();
         await tx.query('UPDATE privacy_requests SET legal_hold=1,restore_hold_episode_id=$1 WHERE id=$2 AND subject_id=$3',
           [s.hold_id,s.request_id,s.account_id]);
+      }
+    } else if (event.kind === 'global-retention-hold-started') {
+      const [row]=await tx.query<{legal_hold:number;restore_hold_episode_id:string|null}>(
+        "SELECT legal_hold,restore_hold_episode_id FROM retention_settings WHERE id='default'",[]);
+      if(!row||row.legal_hold===1&&row.restore_hold_episode_id!==s.hold_id)return unavailable();
+      if(row.legal_hold===0)await tx.query(`UPDATE retention_settings SET legal_hold=1,restore_hold_episode_id=$1,
+        version=version+1,updated_at=greatest(updated_at,$2) WHERE id='default'`,[s.hold_id,recorded_at]);
+    } else if (event.kind === 'asset-retention-hold-started') {
+      const [row]=await tx.query<{owner_id:string;legal_hold:number|null;restore_hold_episode_id:string|null}>(
+        'SELECT a.owner_id,r.legal_hold,r.restore_hold_episode_id FROM assets a LEFT JOIN asset_retention r ON r.asset_id=a.id WHERE a.id=$1',[s.asset_id]);
+      if(row){
+        if(row.owner_id!==s.owner_id||row.legal_hold===null||row.legal_hold===1&&row.restore_hold_episode_id!==s.hold_id)return unavailable();
+        if(row.legal_hold===0)await tx.query(`UPDATE asset_retention SET legal_hold=1,restore_hold_episode_id=$1,
+          version=version+1,updated_at=greatest(updated_at,$2) WHERE asset_id=$3`,[s.hold_id,recorded_at,s.asset_id]);
       }
     } else {
       await tx.query('UPDATE accounts SET disabled_at=coalesce(disabled_at,$1) WHERE id=$2 AND auth_epoch=$3', [recorded_at,s.account_id,Number(s.auth_epoch)]);

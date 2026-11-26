@@ -95,9 +95,11 @@ consent, and guardian-approval revocations without granting new access. A
 recovery for an older device revision preserves the replacement revision and
 revokes only sessions bound to the older revision. Recipient-specific sharing
 requests and media grants can also be revoked without changing another
-recipient, and an exact privacy hold can be reimposed without completing an
-erasure. Hold release remains fenced. Paged recovery is limited to 256 receipts and verifies the
-complete manifest and cursor before any replay. Unsupported restrictions,
+recipient. Exact privacy, global retention, and asset retention holds can
+be reimposed without completing erasure or changing retention deadlines.
+A different active hold is never overwritten, and hold release remains fenced.
+Paged recovery is limited to 256 receipts and verifies the complete manifest
+and cursor before any replay. Unsupported restrictions,
 a mismatched witness, or an ambiguous typed download stays fenced; other
 domains are not silently dropped or replayed. The write adapter captures
 validated PostgreSQL restrictions in the same transaction and checks the

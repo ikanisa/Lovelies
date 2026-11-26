@@ -6,7 +6,7 @@ import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { downloadReservationInput } from '../../restore-journal/test/download-issuance.fixture.mjs';
 import { env, event } from '../../restore-journal/test/fixtures.mjs';
 
-async function combined(t,{sessions=false,face=false,guardian=false,sharing=false,privacy=false}={}) {
+async function combined(t,{sessions=false,face=false,guardian=false,sharing=false,privacy=false,retention=false}={}) {
   const f = await fixture(t);
   f.target = await seedAccount(f.h);
   if(sessions){
@@ -72,6 +72,14 @@ async function combined(t,{sessions=false,face=false,guardian=false,sharing=fals
         VALUES($1,$3,'login','fixture-1','current-revision',$4,'fixture',10000,0,$5),
               ($2,$3,'login','fixture-2','other-revision',$4,'fixture',10000,0,$6)`,
         [f.challenge,f.otherChallenge,f.target,f.profile,f.consent,f.matchConsent]);
+    });
+  }
+  if(retention){
+    await asBackend(f.h.engine,async()=>{
+      await f.h.engine.query(`INSERT INTO lovelies_private.retention_settings(id,version,raw_days,preview_days,face_crop_days,free_cache_days,audit_days,updated_at)
+        VALUES('default',1,60,60,14,2,30,1)`);
+      await f.h.engine.query(`INSERT INTO lovelies_private.asset_retention(asset_id,raw_expires_at,preview_expires_at,updated_at)
+        VALUES($1,50000,70000,1)`,[f.asset]);
     });
   }
   await f.h.engine.exec(`CREATE SCHEMA auth;
@@ -296,4 +304,20 @@ test('an exact grant withdrawal leaves the accepted request and other recipient 
   assert.equal(grants.find(row=>row.id===f.otherGrant).active,1);
   const requests=await privateRows(f.h,'SELECT status FROM lovelies_private.sharing_requests');
   assert.ok(requests.every(row=>row.status==='accepted'));
+});
+
+test('global and asset retention replay takes new holds without changing deadlines or rewriting an existing hold',async t=>{
+  const f=await combined(t,{sharing:true,retention:true}),global=randomUUID(),asset=randomUUID();
+  const events=[event('global-retention-hold-started',{hold_id:global}),event('asset-retention-hold-started',{owner_id:f.target,asset_id:f.asset,hold_id:asset})];
+  await prepare(f,events);
+  await f.db.all('SELECT id FROM accounts');
+  assert.deepEqual(await privateRows(f.h,'SELECT legal_hold,restore_hold_episode_id,version,raw_days FROM lovelies_private.retention_settings'),
+    [{legal_hold:1,restore_hold_episode_id:global,version:2,raw_days:60}]);
+  const assetRows=()=>privateRows(f.h,'SELECT legal_hold,restore_hold_episode_id,version,raw_expires_at,preview_expires_at FROM lovelies_private.asset_retention');
+  assert.deepEqual(await assetRows(),[{legal_hold:1,restore_hold_episode_id:asset,version:2,raw_expires_at:50000,preview_expires_at:70000}]);
+  const expected=(await f.journal.control()).marker,op=intent([event('asset-retention-hold-started',{owner_id:f.target,asset_id:f.asset,hold_id:randomUUID()})]);
+  await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected,...op});
+  await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
+  assert.equal((await assetRows())[0].restore_hold_episode_id,asset);
+  assert.equal((await f.journal.lookup(op.operation_id)).status,'pending');
 });
