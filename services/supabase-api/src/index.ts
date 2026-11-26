@@ -16,6 +16,7 @@ import { handleProcessing } from './processing.ts';
 import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
 import { databaseReadiness } from './schema-readiness.ts';
+import { isCombinedFaceCaptureRoute,qualifyFaceCapture } from './combined-face-qualification.ts';
 import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
 import { qualifyAnonymousLogout,qualifyAnonymousRefresh,qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
 import { maintain } from './jobs.ts';
@@ -107,7 +108,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
         const qualifySignup=candidate&&request.method==='POST'&&path==='/auth/anonymous';
         const qualifyRefresh=candidate&&request.method==='POST'&&path==='/auth/session/refresh';
         const qualifyLogout=candidate&&request.method==='POST'&&path==='/auth/logout';
-        if(candidate&&!qualifySignup&&!qualifyRefresh&&!qualifyLogout&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
+        const qualifyCapture=candidate&&isCombinedFaceCaptureRoute(path,request.method);
+        if(candidate&&!qualifySignup&&!qualifyRefresh&&!qualifyLogout&&!qualifyCapture&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
           throw new ApiError(503,'combined_route_unqualified');
         if(request.method==='OPTIONS'){
           if(!origin)throw new ApiError(403,'origin_required');
@@ -136,6 +138,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
             response=await qualifyAnonymousRefresh(request,ctx,candidate);
           }else if(candidate&&qualifyLogout){
             response=await qualifyAnonymousLogout(request,ctx,candidate);
+          }else if(candidate&&qualifyCapture){
+            response=await qualifyFaceCapture(request,ctx,candidate);
           }else if(candidate){
             const actor=await authenticate(request,ctx);
             if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');

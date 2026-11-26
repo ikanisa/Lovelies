@@ -307,3 +307,12 @@ database alone. It is not waiting on another grant of permission.
    and representative configured Android/iOS. Stop on mismatch; roll back
    serving or forward repair without broad credential changes or resetting
    the hosted database.
+
+The test-only v21 face-capture gate now reuses the existing still-image protocol
+for policy, first-enrollment challenge, returning challenge and signed proof
+staging. The enrollment session must have current managed custody and match the
+exact challenge session; a returning challenge uses its existing device and
+registered reference. Three signed captures stage for enrollment, one for
+returning sign-in. The tests deliberately do not call the inference service or
+issue/upgrade a session. Completion, recovery and profile replacement remain
+unqualified. The deployed v15 constructor does not select this gate.

@@ -8,10 +8,12 @@ import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-au
 import { createApp, createCombinedQualificationHandler, createHandler } from '../src/index.ts';
 import { insertPreparedSession, prepareSession } from '../src/auth.ts';
 import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
+import { captureProofs, enroll, faceVerifierFixture } from './runtime-harness.mjs';
 
-async function setup(t,{timeout=false,refreshMode='success',validityMs=180000}={}){
+async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,beforeBridge}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
   const now=Date.now(),clock={at:now};let calls=0,refreshCalls=0;
+  if(beforeBridge)await beforeBridge(f);
   await f.h.engine.exec(`CREATE SCHEMA auth;
     CREATE TABLE auth.users(id uuid PRIMARY KEY,is_anonymous boolean,deleted_at timestamptz,banned_until timestamptz);
     CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid REFERENCES auth.users(id),not_after timestamptz,created_at timestamptz)`);
@@ -432,4 +434,59 @@ test('test-only logout endpoint binds the signed app session and ignores no subs
   assert.equal((await signupHTTP(f,custody).read(token)).status,401);
   assert.equal(calls,1);
   assert.equal(Number((await f.h.engine.query('SELECT count(*) AS n FROM auth.sessions WHERE id=$1',[sibling])).rows[0].n),1);
+});
+
+function faceHTTP(f) {
+  const unused={fetch:async()=>assert.fail('capture staging must not call inference')};
+  const ctx=createApp(f.db,{...f.context.env,FACE_AUTH_VERIFIER:unused},f.config.now);
+  const edge=createCombinedQualificationHandler(ctx,f.custody);
+  return {json:async(path,{token,body,raw,method=body?'POST':'GET',headers={}}={},status=200)=>{
+    const response=await edge(new Request('https://fixture.invalid'+path,{method,
+      body:body?JSON.stringify(body):raw,headers:{...headers,...(body?{'content-type':'application/json'}:{}),
+        ...(token?{authorization:'Bearer '+token}:{})}}));
+    const payload=await response.json();
+    assert.equal(response.status,status,JSON.stringify(payload));
+    return payload;
+  }};
+}
+
+test('v21 stages three signed still captures under the exact managed enrollment session, but cannot finish enrollment',async t=>{
+  const f=await setup(t,{validityMs:3600000}),local=faceHTTP(f),http=signupHTTP(f);
+  const policy=await local.json('/auth/face/policy');
+  assert.equal(policy.required_captures,3);
+  assert.deepEqual(policy.poses,['front','left','right']);
+  const signup=await (await http.create({operation_key:randomUUID()})).json(),token=signup.access_token;
+  const key=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  await f.db.run(`INSERT INTO account_audience(account_id,age_band,status,version,declared_at,policy_version)
+    VALUES(?,'18_plus','eligible',1,?,'audience-2026-10-24-v1')`,signup.account_id,f.config.now());
+  const body={device_public_jwk:await crypto.subtle.exportKey('jwk',key.publicKey),
+    consent:{purpose:'face_authentication',granted:true,policy_version:'face-policy-fixture-v1'}};
+  await local.json('/auth/face/registration/challenge',{body},401);
+  await local.json('/auth/face/registration/challenge',{body:{...body,enrollment_key:randomUUID()},token},503);
+  const challenge=await local.json('/auth/face/registration/challenge',{body,token},201);
+  assert.equal(challenge.required_captures,3);
+  assert.equal(challenge.purpose,'registration');
+  assert.equal(challenge.account_id,signup.account_id);
+  const completion=await captureProofs(local,challenge,key.privateKey,{token});
+  await local.json('/auth/face/registration/complete',{body:completion,token},503);
+  const me=await (await http.read(token)).json();
+  assert.equal(me.auth_method,'anonymous');
+  assert.equal(me.authenticated,false);
+});
+
+test('v21 stages exactly one signed still capture for a returning registered reference without issuing a new session',async t=>{
+  let registered;
+  const f=await setup(t,{beforeBridge:async f=>{
+    f.h.env.FACE_AUTH_VERIFIER={fetch:async request=>{const form=await request.formData();return Response.json(await faceVerifierFixture(JSON.parse(String(form.get('envelope'))),form));}};
+    registered=await enroll(f.h);
+  }});
+  const local=faceHTTP(f);
+  const body={face_handle:registered.faceHandle,device_id:registered.deviceId};
+  const challenge=await local.json('/auth/face/challenge',{body},201);
+  assert.equal(challenge.required_captures,1);
+  assert.equal(challenge.purpose,'login');
+  assert.equal(challenge.profile_id.length,36);
+  await local.json('/auth/face/proof/'+challenge.challenge_id+'/1',{method:'PUT'},400);
+  const completion=await captureProofs(local,challenge,registered.keys.privateKey);
+  await local.json('/auth/face/complete',{body:completion},503);
 });
