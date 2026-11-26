@@ -5,8 +5,10 @@ import { fixture, seedAccount, privateRows, intent } from './restore-database-fi
 import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.ts';
 import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
+import { createApp, createCombinedQualificationHandler, createHandler } from '../src/index.ts';
+import { insertPreparedSession, prepareSession } from '../src/auth.ts';
 
-async function setup(t,{timeout=false,refreshMode='success'}={}){
+async function setup(t,{timeout=false,refreshMode='success',validityMs=180000}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
   const now=Date.now(),clock={at:now};let calls=0,refreshCalls=0;
   await f.h.engine.exec(`CREATE SCHEMA auth;
@@ -14,7 +16,7 @@ async function setup(t,{timeout=false,refreshMode='success'}={}){
     CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid REFERENCES auth.users(id),not_after timestamptz,created_at timestamptz)`);
   for(const {sql} of migrationLineages().main.bridge)await f.h.engine.exec(sql);
   const tokens={user_id:randomUUID(),session_id:randomUUID(),access_token:'sample-volatile-access',
-    refresh_token:'sample-volatile-refresh',expires_at:now+180000};
+    refresh_token:'sample-volatile-refresh',expires_at:now+validityMs};
   const bindings=()=>privateRows(f.h,'SELECT * FROM lovelies_private.managed_auth_bindings');
   const config={db:f.db,journal:f.journal,environment:'test',now:()=>clock.at,key:Buffer.alloc(32,2).toString('base64url'),provider:{
     async signUp(marker){
@@ -209,3 +211,53 @@ for(const mode of ['wrong-session','wrong-user']){
     assert.equal(row.local_session_id,null);
   });
 }
+
+test('v21 HTTP qualification admits healthy combined DB, but blocks the ordinary restored predecessor request before refresh retry',async t=>{
+  const f=await setup(t,{refreshMode:'timeout',validityMs:1800000});
+  const unusedProvider={fetch:async()=>assert.fail('read-only lane must not dispatch model work')};
+  const context=createApp(f.db,{...f.context.env,FACE_AUTH_VERIFIER:unusedProvider,PHOTO_PROCESSOR:unusedProvider,
+    MODEL_SERVICE_READINESS:async()=>true},f.config.now);
+  const synthetic=createCombinedQualificationHandler(context,f.custody),normal=createHandler(context);
+  const edge=(handler,path,method='GET',token)=>handler(new Request('https://fixture.invalid/functions/v1/lovelies-api'+path,
+    {method,headers:token?{authorization:'Bearer '+token}:{}}));
+  assert.throws(()=>createCombinedQualificationHandler({...context,env:{...context.env,APP_ENV:'production'}},f.custody),
+    /test-only/);
+  assert.equal((await edge(normal,'/health')).status,503);
+  assert.equal((await edge(synthetic,'/health')).status,200);
+  const ready=await edge(synthetic,'/ready');
+  const readiness=await ready.json();
+  assert.equal(ready.status,200,JSON.stringify(readiness));
+  assert.equal(readiness.schema_version,21);
+  assert.equal((await edge(synthetic,'/auth/anonymous','POST')).status,503);
+  assert.equal((await edge(synthetic,'/_internal/maintenance','POST')).status,503);
+  assert.equal((await edge(synthetic,'/me')).status,401);
+  const prepared=await prepareSession({accountId:f.account,roles:['user'],authEpoch:1,authMethod:'anonymous'},context);
+  const binding=await f.custody.prepareAnonymousSignup(f.account,f.attempt);
+  await f.db.transaction(async()=>{
+    await insertPreparedSession(prepared,context,true);
+    await f.custody.bindAnonymousSession(binding,f.account,prepared.id);
+  });
+  const request=()=>edge(synthetic,'/me','GET',prepared.credentials.access_token);
+  const authorized=await request();
+  assert.equal(authorized.status,200);
+  assert.equal((await authorized.json()).user_id,f.account);
+  assert.equal(authorized.headers.get('cache-control'),'no-store, private');
+  await assert.rejects(f.custody.prepareAnonymousRefresh(f.account,prepared.id,randomUUID()),{code:'managed_auth_result_unresolved'});
+  const reservation=(await f.bindings()).find(row=>row.operation==='refresh');
+  await f.db.transaction(()=>f.db.run('DELETE FROM managed_auth_bindings WHERE id=?',reservation.id));
+  const blocked=await request(); // Important: no refresh retry before protected GET.
+  assert.equal(blocked.status,503);
+  assert.deepEqual(await blocked.json(),{error:{code:'managed_auth_refresh_unresolved'}});
+  assert.equal(f.refreshCalls(),1);
+});
+
+test('existing v15 handler remains available and the combined handler rejects the same database',async t=>{
+  const f=await fixture(t);
+  const live=createHandler(f.context),candidate=createCombinedQualificationHandler(f.context,{assertAnonymousSession:()=>assert.fail('v15 must not reach managed custody')});
+  const request=()=>new Request('https://fixture.invalid/health');
+  const healthy=await live(request()),blocked=await candidate(request());
+  assert.equal(healthy.status,200);
+  assert.equal((await healthy.json()).schema_version,15);
+  assert.equal(blocked.status,503);
+  assert.deepEqual((await blocked.json()).database_ready,false);
+});

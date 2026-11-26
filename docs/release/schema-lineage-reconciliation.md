@@ -227,3 +227,21 @@ external journal custody. A prior v13 synthetic PostgreSQL 17 reconstruction
 verified 69 private tables, but used a fixture journal. The combined runtime
 and Edge deployment remain separately gated. Do not advance the hosted schema
 only because the candidate or provider backup exists.
+
+## Combined Edge HTTP qualification
+
+The main Edge entrypoint continues to construct the v15-only handler. The
+separate, explicit test-only handler probes the contiguous v21 lineage,
+selected forced-RLS schema discriminators and the two managed Auth predicates.
+It exercises `GET /health`, `GET /ready` with synthetic model readiness,
+and the existing `GET /me` with both a signed Lovelies anonymous session and
+current encrypted managed Auth custody. In the ordinary protected request
+regression, removing the local refresh reservation does not restore access:
+the independently retained effect prevents a positive response before any
+new refresh attempt. No provider transport is called by protected reads.
+
+Other routes, including anonymous signup, refresh, face registration/login,
+sharing, privacy, Operator and scheduled maintenance are not enabled in this
+v21 HTTP lane. The test factory cannot be selected by the deployed entrypoint.
+HTTP/callback integration and exact provider disposition still precede any
+hosted promotion of the staged migration or application.

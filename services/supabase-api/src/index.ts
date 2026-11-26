@@ -16,6 +16,7 @@ import { handleProcessing } from './processing.ts';
 import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
 import { databaseReadiness } from './schema-readiness.ts';
+import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
@@ -56,10 +57,6 @@ async function maintenanceAuthorized(request:Request,env:SupabaseEnv):Promise<bo
   const candidate=request.headers.get('authorization')??'';
   return (await digest(candidate))===(await digest('Bearer '+secret));
 }
-async function requireCurrentDatabase(ctx:AppContext):Promise<void>{
-  // Recheck on each request so running isolates stop serving after drift.
-  if(!(await databaseReadiness(ctx.db)).ready)throw new ApiError(503,'database_schema_not_ready');
-}
 export function normalizedRequest(request:Request):Request {
   const url=new URL(request.url);
   for(const prefix of ['/functions/v1/lovelies-api','/lovelies-api']){
@@ -67,7 +64,18 @@ export function normalizedRequest(request:Request):Request {
   }
   return new Request(url,request);
 }
+type CandidateAuth={assertAnonymousSession(account:string,session:string):Promise<void>};
 export function createHandler(ctx:AppContext):(request:Request)=>Promise<Response>{
+  return buildHandler(ctx);
+}
+/** Bounded, unwired test lane: the real Edge entrypoint cannot opt into it. */
+export function createCombinedQualificationHandler(ctx:AppContext,custody:CandidateAuth):(request:Request)=>Promise<Response>{
+  if(ctx.env.APP_ENV!=='test')throw new Error('Combined Edge qualification is test-only');
+  return buildHandler(ctx,custody);
+}
+function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)=>Promise<Response>{
+  const readiness=()=>candidate?combinedQualificationReadiness(ctx):databaseReadiness(ctx.db);
+  const requireCurrentDatabase=async()=>{if(!(await readiness()).ready)throw new ApiError(503,'database_schema_not_ready');};
   return async incoming=>{
     const origin=incoming.headers.get('origin');
     const allowed=new Set((ctx.env.ALLOWED_ORIGINS??'').split(',').map(x=>x.trim()).filter(Boolean));
@@ -89,11 +97,13 @@ export function createHandler(ctx:AppContext):(request:Request)=>Promise<Respons
       try{
         if(origin&&!allowed.has(origin))throw new ApiError(403,'origin_not_allowed');
         const path=new URL(request.url).pathname;
+        if(candidate&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
+          throw new ApiError(503,'combined_route_unqualified');
         if(request.method==='OPTIONS'){
           if(!origin)throw new ApiError(403,'origin_required');
           response=new Response(null,{status:204,headers:{'Access-Control-Allow-Methods':'GET,POST,PUT,PATCH,DELETE,OPTIONS','Access-Control-Allow-Headers':'Authorization,Content-Type,X-Lovelies-Download-Capability,X-Lovelies-Capture-SHA256,X-Lovelies-Device-Signature,X-Lovelies-Capture-Bytes,X-Lovelies-Chunk-SHA256','Access-Control-Max-Age':'600'}});
         }else if(request.method==='GET'&&(path==='/health'||path==='/ready')){
-          const {version,ready}=await databaseReadiness(ctx.db);
+          const {version,ready}=await readiness();
           const missing=path==='/ready'?missingConfiguration(ctx.env):[];
           let inferenceReady:boolean|undefined;
           if(path==='/ready'){
@@ -105,19 +115,29 @@ export function createHandler(ctx:AppContext):(request:Request)=>Promise<Respons
             ...(path==='/ready'?{inference_ready:inferenceReady}:{}),verification:'registered_face_comparison',liveness_required:false,hosted_provider_acceptance:false},available?200:503);
         }else if(path==='/_internal/maintenance'&&request.method==='POST'){
           if(!await maintenanceAuthorized(request,ctx.env))throw new ApiError(404,'route_not_found');
-          await requireCurrentDatabase(ctx);
+          await requireCurrentDatabase();
           const result=await maintain(ctx);response=ok(result,result.maintenance_errors||result.failed?503:200);
         }else{
           if(path.startsWith('/_internal'))throw new ApiError(404,'route_not_found');
-          await requireCurrentDatabase(ctx);
-          if(path==='/auth/anonymous'&&request.method==='POST')await limitAuth(request,ctx,'anonymous');
-          if(path.startsWith('/auth/face/recovery/'))await limitAuth(request,ctx,'recovery');
-          if(path.startsWith('/auth/face/profile/'))await limitAuth(request,ctx,'profile');
-          let handled:Response|null=null;
-          for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,handleDownloadV2,handleEntitlements,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
-            handled=await handler(request,ctx);if(handled)break;
+          await requireCurrentDatabase();
+          if(candidate){
+            const actor=await authenticate(request,ctx);
+            if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');
+            await candidate.assertAnonymousSession(actor.accountId,actor.sessionId);
+            const found=await handleAuth(request,ctx);
+            if(!found)throw new ApiError(404,'route_not_found');
+            await candidate.assertAnonymousSession(actor.accountId,actor.sessionId);
+            response=found;
+          }else{
+            if(path==='/auth/anonymous'&&request.method==='POST')await limitAuth(request,ctx,'anonymous');
+            if(path.startsWith('/auth/face/recovery/'))await limitAuth(request,ctx,'recovery');
+            if(path.startsWith('/auth/face/profile/'))await limitAuth(request,ctx,'profile');
+            let handled:Response|null=null;
+            for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,handleDownloadV2,handleEntitlements,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
+              handled=await handler(request,ctx);if(handled)break;
+            }
+            if(!handled)throw new ApiError(404,'route_not_found');response=handled;
           }
-          if(!handled)throw new ApiError(404,'route_not_found');response=handled;
         }
       }catch(error){response=requestFailure(error);}
       finally{cancelUnusedBody(request.body);}

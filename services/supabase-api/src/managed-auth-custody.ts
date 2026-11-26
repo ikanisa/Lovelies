@@ -1,6 +1,6 @@
 import type { ManagedAuthProvider, ManagedTokens } from './managed-auth-provider.ts';
 import type { RestoreJournalClient } from './restore-journal.ts';
-import { claimManagedRefresh, claimManagedSignup } from './managed-auth-signup-fence.ts';
+import { assertNoManagedRefreshDispatch, claimManagedRefresh, claimManagedSignup } from './managed-auth-signup-fence.ts';
 import { ApiError, digest, stable, uuid, type Database } from './types.ts';
 
 type Scope = { id: string; account_id: string; incarnation_id: string; auth_user_id: string; auth_session_id: string };
@@ -216,7 +216,12 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       await db.run(`UPDATE managed_auth_bindings SET state='bound',local_session_id=?,retire_after=?,updated_at=?
         WHERE id=? AND state='prepared'`,session,local.refresh_expires_at,now(),binding);
     },
-    assertAnonymousSession(account:string,session:string):Promise<void> {return db.read(()=>checkBound(account,session));}
+    async assertAnonymousSession(account:string,session:string):Promise<void> {
+      const live=await db.read(async()=>{await checkBound(account,session);return databaseLineage(db);});
+      // Even if a restore lost the local reservation record, the separately
+      // retained dispatch proof must block the old app session before retry.
+      await assertNoManagedRefreshDispatch(config.journal,live,account,session);
+    }
   });
 
   function activeLocal(account:string,session:string,forRefresh=false) {

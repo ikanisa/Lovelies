@@ -68,3 +68,19 @@ export async function claimManagedSignup(journal:RestoreJournalClient,lineage:Li
 export async function claimManagedRefresh(journal:RestoreJournalClient,lineage:Lineage,account:string,predecessor:string,marker:string):Promise<void> {
   await claim(journal,lineage,await managedRefreshEffectID(account,predecessor),marker,'/auth/v1/token');
 }
+
+/** A restored SQL row alone cannot certify a predecessor whose refresh may
+ * have been dispatched. An independent negative read is required to serve. */
+export async function assertNoManagedRefreshDispatch(journal: RestoreJournalClient, lineage:Lineage, account:string,session:string):Promise<void> {
+  const check=async()=>{
+    const control=await journal.control();
+    if(control.state!=='serving'||control.marker.database_id!==lineage.database_id||control.marker.incarnation_id!==lineage.incarnation_id)
+      return refused();
+  };
+  await check();
+  const id=await managedRefreshEffectID(account,session);
+  const absent=await journal.request('/v1/effects/'+id,undefined,(value,status)=>
+    status===404&&exact(value,['error'])&&value.error==='effect_not_found');
+  if(!absent)throw new ApiError(503,'managed_auth_refresh_unresolved');
+  await check();
+}
