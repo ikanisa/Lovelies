@@ -17,6 +17,7 @@ import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
 import { databaseReadiness } from './schema-readiness.ts';
 import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
+import { qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
@@ -64,7 +65,6 @@ export function normalizedRequest(request:Request):Request {
   }
   return new Request(url,request);
 }
-type CandidateAuth={assertAnonymousSession(account:string,session:string):Promise<void>};
 export function createHandler(ctx:AppContext):(request:Request)=>Promise<Response>{
   return buildHandler(ctx);
 }
@@ -87,7 +87,10 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
       return new Response(value.body,{status:value.status,statusText:value.statusText,headers});
     };
     const requestFailure=(error:unknown):Response=>{
-      const path=new URL((activeRequest??normalizedRequest(incoming)).url).pathname;
+      const failedRequest=activeRequest??normalizedRequest(incoming);
+      const path=new URL(failedRequest.url).pathname;
+      if(candidate&&failedRequest.method==='POST'&&path==='/auth/anonymous'&&(!(error instanceof ApiError)||error.status>=500))
+        return ok({error:{code:'managed_auth_signup_outcome_unresolved'}},503);
       if(/^\/downloads\/v2\/(sign|status|content)$/.test(path)&&(!(error instanceof ApiError)||error.status>=500))
         return ok({error:{code:'download_operation_outcome_unresolved'}},503);
       return failure(error);
@@ -97,7 +100,8 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
       try{
         if(origin&&!allowed.has(origin))throw new ApiError(403,'origin_not_allowed');
         const path=new URL(request.url).pathname;
-        if(candidate&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
+        const qualifySignup=candidate&&request.method==='POST'&&path==='/auth/anonymous';
+        if(candidate&&!qualifySignup&&(request.method!=='GET'||!['/health','/ready','/me'].includes(path)))
           throw new ApiError(503,'combined_route_unqualified');
         if(request.method==='OPTIONS'){
           if(!origin)throw new ApiError(403,'origin_required');
@@ -120,7 +124,9 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
         }else{
           if(path.startsWith('/_internal'))throw new ApiError(404,'route_not_found');
           await requireCurrentDatabase();
-          if(candidate){
+          if(candidate&&qualifySignup){
+            response=await qualifyAnonymousSignup(request,ctx,candidate);
+          }else if(candidate){
             const actor=await authenticate(request,ctx);
             if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');
             await candidate.assertAnonymousSession(actor.accountId,actor.sessionId);

@@ -228,7 +228,7 @@ test('v21 HTTP qualification admits healthy combined DB, but blocks the ordinary
   const readiness=await ready.json();
   assert.equal(ready.status,200,JSON.stringify(readiness));
   assert.equal(readiness.schema_version,21);
-  assert.equal((await edge(synthetic,'/auth/anonymous','POST')).status,503);
+  assert.equal((await edge(synthetic,'/auth/session/refresh','POST')).status,503);
   assert.equal((await edge(synthetic,'/_internal/maintenance','POST')).status,503);
   assert.equal((await edge(synthetic,'/me')).status,401);
   const prepared=await prepareSession({accountId:f.account,roles:['user'],authEpoch:1,authMethod:'anonymous'},context);
@@ -260,4 +260,66 @@ test('existing v15 handler remains available and the combined handler rejects th
   assert.equal((await healthy.json()).schema_version,15);
   assert.equal(blocked.status,503);
   assert.deepEqual((await blocked.json()).database_ready,false);
+});
+
+function signupHTTP(f,custody=f.custody) {
+  const context=createApp(f.db,f.context.env,f.config.now);
+  const handler=createCombinedQualificationHandler(context,custody);
+  const create=(body)=>handler(new Request('https://fixture.invalid/functions/v1/lovelies-api/auth/anonymous',
+    {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}));
+  const read=(token)=>handler(new Request('https://fixture.invalid/functions/v1/lovelies-api/me',{headers:{authorization:'Bearer '+token}}));
+  return {create,read};
+}
+
+test('managed signup delivers only the committed Lovelies credentials and does not redeliver them on a repeat',async t=>{
+  const f=await setup(t,{validityMs:1800000}),http=signupHTTP(f),operation_key=randomUUID();
+  const invalid=await http.create({operation_key,account_id:f.other});
+  assert.equal(invalid.status,400);
+  assert.equal(f.calls(),0);
+  const res=await http.create({operation_key});
+  assert.equal(res.status,201);
+  assert.equal(res.headers.get('cache-control'),'no-store, private');
+  const issued=await res.json();
+  const raw=JSON.stringify(issued);
+  assert(!raw.includes(f.tokens.access_token)&&!raw.includes(f.tokens.refresh_token));
+  assert.equal(issued.auth_method,'anonymous');
+  const caller=await http.read(issued.access_token);
+  assert.equal(caller.status,200);
+  assert.equal((await caller.json()).user_id,issued.account_id);
+  const replay=await http.create({operation_key});
+  assert.equal(replay.status,503);
+  assert.deepEqual(await replay.json(),{error:{code:'managed_auth_signup_outcome_unresolved'}});
+  const [bound]=await f.bindings();
+  assert.equal(bound.account_id,issued.account_id);
+  assert.equal(bound.state,'bound');
+  assert.equal(f.calls(),1);
+});
+
+test('provider reply uncertainty never delivers credentials or creates a local signup account',async t=>{
+  const f=await setup(t,{timeout:true,validityMs:1800000}),http=signupHTTP(f),operation_key=randomUUID();
+  const before=await privateRows(f.h,'SELECT id FROM lovelies_private.accounts ORDER BY id');
+  for(let n=0;n<2;n++){
+    const denied=await http.create({operation_key});
+    assert.equal(denied.status,503);
+    assert.deepEqual(await denied.json(),{error:{code:'managed_auth_signup_outcome_unresolved'}});
+  }
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.accounts ORDER BY id'),before);
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.sessions'),[]);
+  assert.equal(f.calls(),1);
+});
+
+test('a failed local signup commit never releases credentials and a subsequent request never re-dispatches',async t=>{
+  const f=await setup(t,{validityMs:1800000}),operation_key=randomUUID();
+  let inject=true;
+  const http=signupHTTP(f,{...f.custody,bindAnonymousSession:async(...args)=>{
+    await f.custody.bindAnonymousSession(...args);
+    if(inject){inject=false;f.faults.beforeCommit=true;}
+  }});
+  for(let n=0;n<2;n++){
+    const denied=await http.create({operation_key});
+    assert.equal(denied.status,503);
+    assert.deepEqual(await denied.json(),{error:{code:'managed_auth_signup_outcome_unresolved'}});
+  }
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.sessions'),[]);
+  assert.equal(f.calls(),1);
 });

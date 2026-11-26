@@ -240,8 +240,20 @@ regression, removing the local refresh reservation does not restore access:
 the independently retained effect prevents a positive response before any
 new refresh attempt. No provider transport is called by protected reads.
 
-Other routes, including anonymous signup, refresh, face registration/login,
+Other routes, including refresh, face registration/login,
 sharing, privacy, Operator and scheduled maintenance are not enabled in this
 v21 HTTP lane. The test factory cannot be selected by the deployed entrypoint.
 HTTP/callback integration and exact provider disposition still precede any
 hosted promotion of the staged migration or application.
+
+The v21 qualification handler also exercises the test-only
+`POST /auth/anonymous` path with exactly one UUIDv4 operation key. A
+domain-separated digest under the synthetic application key binds the
+operation and initial account to that key. Provider dispatch must already be
+independently authorized. Local account creation, session creation and
+encrypted binding commit together. Responses contain only freshly committed
+Lovelies credentials, never managed provider credentials. Repeat keys, lost
+provider replies and uncertain database commits do not redispatch or deliver
+credentials. This deliberately does not claim safe redelivery, lost reply
+recovery, renewal or legacy native wire compatibility; production request
+identity, recovery semantics and key rotation need separate qualification.
