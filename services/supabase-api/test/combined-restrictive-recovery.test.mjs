@@ -6,7 +6,7 @@ import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { downloadReservationInput } from '../../restore-journal/test/download-issuance.fixture.mjs';
 import { env, event } from '../../restore-journal/test/fixtures.mjs';
 
-async function combined(t,{sessions=false}={}) {
+async function combined(t,{sessions=false,face=false,guardian=false}={}) {
   const f = await fixture(t);
   f.target = await seedAccount(f.h);
   if(sessions){
@@ -15,6 +15,42 @@ async function combined(t,{sessions=false}={}) {
       (id,account_id,refresh_hash,expires_at,refresh_expires_at,auth_epoch,auth_method,created_at)
       VALUES($1,$3,'fixture-one',9000,10000,1,'anonymous',1),
             ($2,$3,'fixture-two',9000,10000,1,'anonymous',1)`,[f.session,f.otherSession,f.target]));
+  }
+  if(sessions){
+    f.device=randomUUID();
+    await asBackend(f.h.engine,async()=>{
+      await f.h.engine.query(`INSERT INTO lovelies_private.auth_devices(id,account_id,public_jwk,revision,status,created_at,face_handle)
+         VALUES($1,$2,'{}','r2','active',1,'synthetic-handle')`,[f.device,f.target]);
+      await f.h.engine.query(`UPDATE lovelies_private.sessions SET device_id=$1,device_revision=CASE WHEN id=$2 THEN 'r1' ELSE 'r2' END
+         WHERE account_id=$3`,[f.device,f.session,f.target]);
+    });
+  }
+  if(guardian){
+    f.guardian=await seedAccount(f.h);f.guardianRequest=randomUUID();f.approval=randomUUID();f.otherApproval=randomUUID();
+    await asBackend(f.h.engine,async()=>{
+      await f.h.engine.query(`INSERT INTO lovelies_private.guardian_requests(id,child_account_id,guardian_account_id,state,child_audience_version,policy_version,created_at,expires_at)
+        VALUES($1,$2,$3,'approved',1,'fixture',1,10000)`,[f.guardianRequest,f.target,f.guardian]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.guardian_purpose_approvals(id,request_id,child_account_id,guardian_account_id,guardian_audience_version,purpose,policy_version,status,created_at,expires_at)
+        VALUES($1,$3,$4,$5,1,'face_authentication','fixture','approved',1,10000),
+          ($2,$3,$4,$5,1,'photo_matching','fixture','approved',1,10000)`,[f.approval,f.otherApproval,f.guardianRequest,f.target,f.guardian]);
+    });
+  }
+  if(face){
+    f.consent=randomUUID();f.matchConsent=randomUUID();f.profile=randomUUID();
+    f.challenge=randomUUID();f.otherChallenge=randomUUID();
+    await asBackend(f.h.engine,async()=>{
+      await f.h.engine.query(`INSERT INTO lovelies_private.consents(id,account_id,purpose,policy_version,status)
+        VALUES($1,$3,'face_authentication','fixture','granted'),($2,$3,'photo_matching','fixture','granted')`,[f.consent,f.matchConsent,f.target]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.face_profiles(account_id,id,revision,model_id,template_key,
+        template_digest,status,consent_id,auth_enabled,auth_epoch,auth_consent_id)
+        VALUES($1,$2,'current-revision','fixture','private/fixture','fixture','active',$3,1,1,$4)`,
+        [f.target,f.profile,f.matchConsent,f.consent]);
+      await f.h.engine.query(`INSERT INTO lovelies_private.auth_challenges(id,account_id,purpose,nonce,profile_revision,
+        profile_id,policy_version,expires_at,created_at,consent_id)
+        VALUES($1,$3,'login','fixture-1','current-revision',$4,'fixture',10000,0,$5),
+              ($2,$3,'login','fixture-2','other-revision',$4,'fixture',10000,0,$6)`,
+        [f.challenge,f.otherChallenge,f.target,f.profile,f.consent,f.matchConsent]);
+    });
   }
   await f.h.engine.exec(`CREATE SCHEMA auth;
     CREATE TABLE auth.users(id uuid PRIMARY KEY,is_anonymous boolean,deleted_at timestamptz,banned_until timestamptz);
@@ -63,7 +99,7 @@ test('rolled-back write replays only retirement; lost recovery ack preserves one
 
 test('unsupported restriction leaves the entire plan pending without a partial retirement or witness', async t=>{
   const f=await combined(t),target=f.target;
-  const op=intent([retirement(target),event()]);
+  const op=intent([retirement(target),event('sharing-request-retired',{sender_id:target,recipient_id:randomUUID(),request_id:randomUUID()})]);
   await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected:f.marker,...op});
   await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
   assert.equal((await accounts(f))[0].disabled_at,null);
@@ -138,4 +174,63 @@ test('session retirement affects only the original account and exact session', a
   assert.ok(Number(retired.revoked_at)>0);
   assert.equal(retired.revoked_at,retired.refresh_consumed_at);
   assert.deepEqual(other,{id:f.otherSession,revoked_at:null,refresh_consumed_at:null});
+});
+
+const prepare = (f,events)=>f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected:f.marker,...intent(events)});
+const consentRows = f=>privateRows(f.h,'SELECT id,status,revoked_at FROM lovelies_private.consents');
+const challengeRows = f=>privateRows(f.h,'SELECT id,status,used_at FROM lovelies_private.auth_challenges');
+const profileRow = async f=>(await privateRows(f.h,'SELECT status,auth_enabled,revision FROM lovelies_private.face_profiles'))[0];
+
+test('consent recovery revokes only the exact purpose, disables its authentication and cancels only its challenge',async t=>{
+  const f=await combined(t,{face:true});
+  await prepare(f,[event('consent-withdrawn',{account_id:f.target,consent_id:f.consent,purpose:'face_authentication'})]);
+  await f.db.all('SELECT id FROM accounts');
+  const cs=await consentRows(f),ch=await challengeRows(f);
+  assert.equal(cs.find(r=>r.id===f.consent).status,'revoked');
+  assert.deepEqual(cs.find(r=>r.id===f.matchConsent),{id:f.matchConsent,status:'granted',revoked_at:null});
+  assert.deepEqual(await profileRow(f),{status:'active',auth_enabled:0,revision:'current-revision'});
+  assert.equal(ch.find(r=>r.id===f.challenge).status,'cancelled');
+  assert.deepEqual(ch.find(r=>r.id===f.otherChallenge),{id:f.otherChallenge,status:'pending',used_at:null});
+});
+
+test('a contradictory consent identity fences recovery and rolls back other revocations',async t=>{
+  const f=await combined(t,{face:true});
+  const op=await prepare(f,[retirement(f.target),event('consent-withdrawn',{account_id:f.target,consent_id:f.consent,purpose:'photo_matching'})]);
+  await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
+  assert.equal((await accounts(f))[0].disabled_at,null);
+  assert.equal((await consentRows(f)).find(r=>r.id===f.consent).status,'granted');
+  assert.deepEqual(await witnesses(f),[]);assert.deepEqual(await facts(f),[]);
+  assert.equal((await f.journal.lookup(op.plan.operation_id)).status,'pending');
+});
+
+test('profile recovery retires only the exact revision and preserves unrelated challenge authority',async t=>{
+  const f=await combined(t,{face:true});
+  await prepare(f,[event('profile-retired',{account_id:f.target,profile_id:f.profile,profile_revision:'current-revision'})]);
+  await f.db.all('SELECT id FROM accounts');
+  assert.deepEqual(await profileRow(f),{status:'revoked',auth_enabled:0,revision:'current-revision'});
+  const ch=await challengeRows(f);
+  assert.equal(ch.find(r=>r.id===f.challenge).status,'cancelled');
+  assert.equal(ch.find(r=>r.id===f.otherChallenge).status,'pending');
+  assert.equal((await consentRows(f)).find(r=>r.id===f.matchConsent).status,'granted');
+});
+
+test('retiring a predecessor device revision invalidates its sessions but preserves the replacement revision',async t=>{
+  const f=await combined(t,{sessions:true});
+  await prepare(f,[event('device-retired',{account_id:f.target,device_id:f.device,device_revision:'r1'})]);
+  await f.db.all('SELECT id FROM accounts');
+  const [device]=await privateRows(f.h,'SELECT status,revision,face_handle FROM lovelies_private.auth_devices');
+  assert.deepEqual(device,{status:'active',revision:'r2',face_handle:'synthetic-handle'});
+  const sessions=await privateRows(f.h,'SELECT id,revoked_at FROM lovelies_private.sessions');
+  assert.ok(Number(sessions.find(row=>row.id===f.session).revoked_at)>0);
+  assert.equal(sessions.find(row=>row.id===f.otherSession).revoked_at,null);
+});
+
+test('guardian approval recovery retires the exact consent purpose, not the request or another approval',async t=>{
+  const f=await combined(t,{guardian:true});
+  await prepare(f,[event('guardian-approval-retired',{child_account_id:f.target,guardian_request_id:f.guardianRequest,guardian_approval_id:f.approval,purpose:'face_authentication'})]);
+  await f.db.all('SELECT id FROM accounts');
+  const rows=await privateRows(f.h,'SELECT id,status,revoked_at FROM lovelies_private.guardian_purpose_approvals');
+  assert.equal(rows.find(row=>row.id===f.approval).status,'revoked');
+  assert.deepEqual(rows.find(row=>row.id===f.otherApproval),{id:f.otherApproval,status:'approved',revoked_at:null});
+  assert.equal((await privateRows(f.h,'SELECT state FROM lovelies_private.guardian_requests'))[0].state,'approved');
 });

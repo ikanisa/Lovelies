@@ -90,8 +90,10 @@ journal is acknowledged afterwards. An explicit repeat of a recovered
 operation ID stops before business SQL and is not reported as a committed write.
 Typed download settlement remains separate and requires its original proof.
 
-An inline or manifest plan can replay exact account-authority and session
-retirements. Paged recovery is limited to 256 receipts and verifies the
+An inline or manifest plan can replay exact account, session, device, profile,
+consent, and guardian-approval revocations without granting new access. A
+recovery for an older device revision preserves the replacement revision and
+revokes only sessions bound to the older revision. Paged recovery is limited to 256 receipts and verifies the
 complete manifest and cursor before any replay. Unsupported restrictions,
 a mismatched witness, or an ambiguous typed download stays fenced; other
 domains are not silently dropped or replayed. The write adapter captures

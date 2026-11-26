@@ -2,12 +2,13 @@ import type { SqlConnection } from './database.ts';
 import type { RestoreEventReceipt } from './restore-journal.ts';
 import { ApiError, stable } from './types.ts';
 
+const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired']);
 const unavailable = (): never => { throw new ApiError(503, 'restore_reconciliation_required'); };
 
 /** Intentionally narrow: a plan containing any unsupported restriction leaves
  * the whole transaction pending. No provider calls or positive mutations. */
 export async function replayRestrictions(tx: SqlConnection, receipts: readonly RestoreEventReceipt[]): Promise<void> {
-  if (receipts.some(({event}) => event.kind !== 'session-retired' && event.kind !== 'account-authority-retired')) return unavailable();
+  if (receipts.some(({event}) => !supported.has(event.kind))) return unavailable();
   await tx.query("SELECT set_config('lovelies.restore_replay','on',true)", []);
   for (const receipt of receipts) {
     const {event, recorded_at, sequence, hash} = receipt;
@@ -22,6 +23,33 @@ export async function replayRestrictions(tx: SqlConnection, receipts: readonly R
       await tx.query('DELETE FROM media_tickets WHERE session_id=$1 AND account_id=$2', [s.session_id,s.account_id]);
       await tx.query('DELETE FROM download_tickets WHERE session_id=$1 AND account_id=$2', [s.session_id,s.account_id]);
       await tx.query('UPDATE privacy_export_grants SET consumed_at=coalesce(consumed_at,$1) WHERE session_id=$2 AND subject_id=$3', [recorded_at,s.session_id,s.account_id]);
+    } else if (event.kind === 'consent-withdrawn') {
+      const rows = await tx.query<{account_id:string;purpose:string}>('SELECT account_id,purpose FROM consents WHERE id=$1',[s.consent_id]);
+      if (rows.length && (rows[0].account_id !== s.account_id || rows[0].purpose !== s.purpose)) return unavailable();
+      await tx.query("UPDATE consents SET status='revoked',revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND account_id=$3 AND purpose=$4",[recorded_at,s.consent_id,s.account_id,s.purpose]);
+      if (s.purpose === 'face_authentication') {
+        await tx.query('UPDATE face_profiles SET auth_enabled=0 WHERE auth_consent_id=$1 AND account_id=$2',[s.consent_id,s.account_id]);
+        await tx.query('UPDATE sessions SET revoked_at=coalesce(revoked_at,$1),refresh_consumed_at=coalesce(refresh_consumed_at,$1) WHERE face_consent_id=$2 AND account_id=$3',[recorded_at,s.consent_id,s.account_id]);
+      }
+      await tx.query("UPDATE face_profile_operations SET state='cancelled' WHERE consent_id=$1 AND account_id=$2 AND state='pending'",[s.consent_id,s.account_id]);
+      await tx.query("UPDATE auth_challenges SET status='cancelled',used_at=coalesce(used_at,$1) WHERE consent_id=$2 AND account_id=$3 AND used_at IS NULL",[recorded_at,s.consent_id,s.account_id]);
+    } else if (event.kind === 'profile-retired') {
+      const matches=await tx.query<{id:string}>('SELECT id FROM face_profiles WHERE account_id=$1 AND revision=$2',[s.account_id,s.profile_revision]);
+      if(matches.length&&matches[0].id!==s.profile_id)return unavailable();
+      await tx.query("UPDATE face_profiles SET status='revoked',auth_enabled=0 WHERE id=$1 AND account_id=$2 AND revision=$3",[s.profile_id,s.account_id,s.profile_revision]);
+      await tx.query('UPDATE sessions SET revoked_at=coalesce(revoked_at,$1),refresh_consumed_at=coalesce(refresh_consumed_at,$1) WHERE account_id=$2 AND face_profile_revision=$3',[recorded_at,s.account_id,s.profile_revision]);
+      await tx.query("UPDATE auth_challenges SET status='cancelled',used_at=coalesce(used_at,$1) WHERE account_id=$2 AND profile_id=$3 AND profile_revision=$4 AND used_at IS NULL",[recorded_at,s.account_id,s.profile_id,s.profile_revision]);
+    } else if (event.kind === 'device-retired') {
+      const rows=await tx.query<{account_id:string}>('SELECT account_id FROM auth_devices WHERE id=$1',[s.device_id]);
+      if(rows.length&&rows[0].account_id!==s.account_id)return unavailable();
+      await tx.query("UPDATE auth_devices SET status='revoked',face_handle=NULL WHERE id=$1 AND account_id=$2 AND revision=$3",[s.device_id,s.account_id,s.device_revision]);
+      await tx.query('UPDATE sessions SET revoked_at=coalesce(revoked_at,$1),refresh_consumed_at=coalesce(refresh_consumed_at,$1) WHERE device_id=$2 AND account_id=$3 AND device_revision=$4',[recorded_at,s.device_id,s.account_id,s.device_revision]);
+    } else if (event.kind === 'guardian-approval-retired') {
+      const rows=await tx.query<{request_id:string;child_account_id:string;purpose:string}>(
+        'SELECT request_id,child_account_id,purpose FROM guardian_purpose_approvals WHERE id=$1',[s.guardian_approval_id]);
+      if(rows.length&&(rows[0].request_id!==s.guardian_request_id||rows[0].child_account_id!==s.child_account_id||rows[0].purpose!==s.purpose))return unavailable();
+      await tx.query("UPDATE guardian_purpose_approvals SET status='revoked',revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND request_id=$3 AND child_account_id=$4 AND purpose=$5",
+        [recorded_at,s.guardian_approval_id,s.guardian_request_id,s.child_account_id,s.purpose]);
     } else {
       await tx.query('UPDATE accounts SET disabled_at=coalesce(disabled_at,$1) WHERE id=$2 AND auth_epoch=$3', [recorded_at,s.account_id,Number(s.auth_epoch)]);
     }
