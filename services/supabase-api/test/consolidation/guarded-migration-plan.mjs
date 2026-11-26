@@ -15,6 +15,12 @@ function guard(version, required, forbidden) {
       WHERE n.nspname='lovelies_private' AND c.relname='${name}' AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity
       AND NOT pg_catalog.has_table_privilege('anon',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       AND NOT pg_catalog.has_table_privilege('authenticated',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))`),
+    ...(version===13?['media_tickets','download_tickets'].map(name=>`NOT EXISTS(
+      SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_constraint k ON k.conrelid=a.attrelid
+      WHERE a.attrelid='lovelies_private.${name}'::pg_catalog.regclass AND a.attname='authority_json'
+      AND a.atttypid='pg_catalog.text'::pg_catalog.regtype AND NOT a.attisdropped AND NOT a.attnotnull
+      AND k.contype='c' AND k.convalidated AND k.conkey=ARRAY[a.attnum]
+      AND pg_catalog.pg_get_constraintdef(k.oid)='CHECK (((authority_json IS NULL) OR (jsonb_typeof((authority_json)::jsonb) = ''object''::text)))')`):[]),
     ...forbidden.map(name => `pg_catalog.to_regclass('lovelies_private.${name}') IS NOT NULL`),
   ];
   return `DO $lovelies_lineage_guard$ BEGIN
@@ -22,7 +28,7 @@ function guard(version, required, forbidden) {
 END $lovelies_lineage_guard$;`;
 }
 
-export const migrationLanes = Object.freeze(['fresh','historical-v8','historical-v12','main-v15','draft-v19']);
+export const migrationLanes = Object.freeze(['fresh','historical-v8','historical-v12','hosted-v13','main-v15','draft-v19']);
 export function guardedMigrationPlan(lane) {
   if (!migrationLanes.includes(lane)) throw new Error('unknown_lovelies_migration_lane');
   const histories=migrationLineages();
@@ -31,6 +37,8 @@ export function guardedMigrationPlan(lane) {
     fresh:{migrations:canonical, expected:0, required:[], forbidden:[]},
     'historical-v8':{migrations:canonical.slice(2), expected:8, required:[], forbidden:[...pins,...combined]},
     'historical-v12':{migrations:canonical.slice(6), expected:12, required:pins, forbidden:combined},
+    'hosted-v13':{migrations:[...histories.main.original,...histories.main.bridge], expected:13,
+      required:[...pins,'media_tickets','download_tickets'], forbidden:combined},
     'main-v15':{migrations:histories.main.bridge, expected:15, required:[...pins,...mainTables], forbidden:candidateTables},
     'draft-v19':{migrations:histories.candidate.bridge, expected:19, required:[...pins,...candidateTables], forbidden:mainTables},
   };

@@ -129,7 +129,7 @@ release does not use it. Retain and verify the subscription terms/EULA link.
 
 `node scripts/export-lovelies-offline-migration-plan.mjs main-v15` prints
 transaction-wrapped, checksum-addressed SQL for offline review. Supported lanes
-are `fresh`, `historical-v8`, `historical-v12`, `main-v15`, and `draft-v19`.
+are `fresh`, `historical-v8`, `historical-v12`, `hosted-v13`, `main-v15`, and `draft-v19`.
 The exporter never connects to a database. The candidates hold the existing
 writer lock, verify contiguous version history and distinguishing protected
 tables before changes, and verify the combined catalog markers before commit.
@@ -186,3 +186,21 @@ recovery must also reconcile the restored predecessor's access and provider
 disposition before resuming it. The journal currently records dispatch, not
 provider cleanup or permission to resume. Refresh delivery/cancellation and
 orphan identity reconciliation remain release gates.
+
+
+## Hosted v13 checkpoint
+
+Read-only inspection on 26 November 2026 found the designated hosted
+project healthy on PostgreSQL 17.11. Application schema history is
+contiguous through v13, and the seven Supabase ledger entries correspond to
+the pinned common prefix. Both v13 private ticket checks match exactly.
+There were 69 forced-RLS private tables, three recognized private buckets,
+no listed Edge Functions and no installed database restore-control row.
+These are metadata observations, not a backup, application smoke test,
+proof of independent journal custody or deployment authorization.
+
+The offline `hosted-v13` bridge begins after the seven already recorded
+files. It refuses a missing or altered v13 ticket authority constraint even
+if the version number matches. Release still needs backup/restore evidence,
+a ledger-compatible migration package and exact API/runtime configuration,
+including independent restore authority. No hosted changes were made.

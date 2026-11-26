@@ -147,7 +147,7 @@ test('unmodified competing migration fails closed; no partial schema/version adv
     assert.equal((await engine.query("SELECT to_regclass('lovelies_private.privacy_export_deliveries') IS NULL absent")).rows[0].absent, true);
   }));
 
-test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v19 converge', async () => {
+test('fresh rehearsal and upgrades from historical v8/v12, hosted v13, main v15 and draft v19 converge', async () => {
   const fresh = await withEngine(async (engine, realDatabase) => {
     const plan=guardedMigrationPlan('fresh');
     await apply(engine, [{file:plan.lane,sql:plan.body}], realDatabase);
@@ -160,7 +160,7 @@ test('fresh rehearsal and upgrades from historical v8/v12, main v15 and draft v1
     bridge: [...lineages.common.slice(count), ...lineages.main.original, ...lineages.main.bridge],
   });
   const lanes = { 'historical-v8': historical(8,2), 'historical-v12': historical(12,6),
-    'main-v15': lineages.main, 'draft-v19': lineages.candidate };
+    'hosted-v13': historical(13,7), 'main-v15': lineages.main, 'draft-v19': lineages.candidate };
   for (const [name, lane] of Object.entries(lanes)) {
     const upgraded = await withEngine(async (engine, realDatabase) => {
       await apply(engine, [...(lane.prefix??lineages.common), ...lane.original], realDatabase);
@@ -206,3 +206,15 @@ test('guarded candidate refuses the competing v15, missing history, and a public
     });
   }
 });
+
+
+test('hosted v13 plan refuses a same-version ticket authority check that has drifted', () =>
+  withEngine(async(engine,realDatabase)=>{
+    await apply(engine,lineages.common,realDatabase);
+    await engine.exec(`ALTER TABLE lovelies_private.download_tickets DROP CONSTRAINT download_tickets_authority_json_check;
+      ALTER TABLE lovelies_private.download_tickets ADD CONSTRAINT download_tickets_authority_json_check CHECK (authority_json IS NULL OR length(authority_json)>0)`);
+    const before=(await engine.query(catalog)).rows,plan=guardedMigrationPlan('hosted-v13');
+    await assert.rejects(apply(engine,[{file:plan.lane,sql:plan.body}],realDatabase),/lovelies_lineage_guard_failed/);
+    assert.equal(await version(engine),13);
+    assert.deepEqual((await engine.query(catalog)).rows,before);
+  }));
