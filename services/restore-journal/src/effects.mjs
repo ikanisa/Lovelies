@@ -21,8 +21,8 @@ export function validateEffect(value){
     value.target.object_key.split('/').some(x=>!x||x==='.'||x==='..'))fail(400,'effect_invalid');
  }else if(!exact(value.target,['service','method','path']))fail(400,'effect_invalid');
  else if(value.target.service==='managed-auth'){
-  // The signup fence is an opaque intent, not a log of credential traffic.
-  if(value.target.method!=='POST'||value.target.path!=='/auth/v1/signup'||value.byte_size!==0)fail(400,'effect_invalid');
+  // The managed Auth fence is an opaque intent, not a log of credential traffic.
+  if(value.target.method!=='POST'||!['/auth/v1/signup','/auth/v1/token'].includes(value.target.path)||value.byte_size!==0)fail(400,'effect_invalid');
  }else if(!['inference','push','store'].includes(value.target.service)||
     !['POST','PUT','PATCH','DELETE'].includes(value.target.method)||typeof value.target.path!=='string'||value.target.path.length>512||
     !value.target.path.startsWith('/')||/[?#\x00-\x20]/.test(value.target.path))fail(400,'effect_invalid');

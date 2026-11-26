@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { fixture, seedAccount, privateRows, intent } from './restore-database-fixture.mjs';
 import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.ts';
-import { managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
+import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
 
-async function setup(t,{timeout=false}={}){
+async function setup(t,{timeout=false,refreshMode='success'}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
-  const now=Date.now(),clock={at:now};let calls=0;
+  const now=Date.now(),clock={at:now};let calls=0,refreshCalls=0;
   await f.h.engine.exec(`CREATE SCHEMA auth;
     CREATE TABLE auth.users(id uuid PRIMARY KEY,is_anonymous boolean,deleted_at timestamptz,banned_until timestamptz);
     CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid REFERENCES auth.users(id),not_after timestamptz,created_at timestamptz)`);
@@ -25,13 +25,20 @@ async function setup(t,{timeout=false}={}){
       await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[tokens.session_id,tokens.user_id]);
       if(timeout)throw new Error('simulated provider timeout after external effect');
       return tokens;
+    },
+    async refresh(previous){
+      refreshCalls++;
+      assert.equal(previous,tokens.refresh_token);
+      if(refreshMode==='timeout')throw new Error('synthetic rotation reply lost');
+      return {...tokens,session_id:refreshMode==='wrong-session'?randomUUID():tokens.session_id,
+        user_id:refreshMode==='wrong-user'?randomUUID():tokens.user_id,refresh_token:'synthetic-refresh-after-rotation'};
     }
   }};
   const custody=await createSyntheticManagedAuthCustody(config);
   const appSession=(id=session,owner=account)=>f.db.run(`INSERT INTO sessions
     (id,account_id,refresh_hash,expires_at,refresh_expires_at,auth_epoch,auth_method,created_at)
     VALUES(?,?,?, ?,?,1,'anonymous',?)`,id,owner,'fixture-hash-'+id,now+120000,now+120000,now);
-  return {...f,config,custody,account,other,attempt,session,appSession,tokens,bindings,clock,calls:()=>calls};
+  return {...f,config,custody,account,other,attempt,session,appSession,tokens,bindings,clock,calls:()=>calls,refreshCalls:()=>refreshCalls};
 }
 
 test('custody is opt-in and the provider result is encrypted and bound in the exact anonymous local transaction',async t=>{
@@ -126,3 +133,79 @@ test('a stored dispatch whose acknowledgement is lost never reaches the provider
   await assert.rejects(f.custody.prepareAnonymousSignup(f.account,f.attempt),{code:'managed_auth_preparation_unavailable'});
   assert.equal(f.calls(),0);
 });
+
+async function withPredecessor(t,options){
+  const f=await setup(t,options),id=await f.custody.prepareAnonymousSignup(f.account,f.attempt);
+  await f.db.transaction(async()=>{await f.appSession();await f.custody.bindAnonymousSession(id,f.account,f.session);});
+  return {...f,oldBinding:id,rotation:randomUUID(),successor:randomUUID()};
+}
+
+test('an authenticated provider refresh replaces the exact local session and destroys predecessor ciphertext atomically',async t=>{
+  const f=await withPredecessor(t);
+  const id=await f.custody.prepareAnonymousRefresh(f.account,f.session,f.rotation);
+  assert.equal(await f.custody.prepareAnonymousRefresh(f.account,f.session,f.rotation),id);
+  assert.equal(f.refreshCalls(),1);
+  await assert.rejects(f.custody.assertAnonymousSession(f.account,f.session),{code:'managed_auth_refresh_unresolved'});
+  const op=intent();
+  await f.db.transaction(async()=>{
+    await f.appSession(f.successor);
+    await f.custody.bindAnonymousRefresh(id,f.account,f.session,f.successor);
+  },op);
+  await f.custody.assertAnonymousSession(f.account,f.successor);
+  await assert.rejects(f.custody.assertAnonymousSession(f.account,f.session),{code:'managed_auth_session_invalid'});
+  const rows=await f.bindings(),old=rows.find(r=>r.id===f.oldBinding),next=rows.find(r=>r.id===id);
+  assert.equal(old.state,'superseded');
+  assert.equal(old.ciphertext,null);
+  assert.equal(old.iv,null);
+  assert.equal(next.state,'bound');
+  assert.equal(next.local_session_id,f.successor);
+  assert.equal(next.auth_session_id,old.auth_session_id);
+  const record=await f.journal.lookup(op.operation_id);
+  assert.equal(record.status,'committed');
+  assert.deepEqual(record.plan.events[0].scope,{account_id:f.account,session_id:f.session});
+});
+
+test('a failed atomic refresh write leaves no successor and the original retirement pending',async t=>{
+  const f=await withPredecessor(t);
+  const id=await f.custody.prepareAnonymousRefresh(f.account,f.session,f.rotation),op=intent();
+  f.faults.beforeCommit=true;
+  await assert.rejects(f.db.transaction(async()=>{
+    await f.appSession(f.successor);
+    await f.custody.bindAnonymousRefresh(id,f.account,f.session,f.successor);
+  },op));
+  const pending=await f.journal.lookup(op.operation_id);
+  assert.equal(pending.status,'pending');
+  assert.deepEqual(pending.plan.events[0].scope,{account_id:f.account,session_id:f.session});
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.sessions'),[{id:f.session}]);
+  const rows=await f.bindings();
+  assert.equal(rows.find(r=>r.id===id).state,'prepared');
+  assert.equal(rows.find(r=>r.id===f.oldBinding).state,'bound');
+  assert.equal(f.refreshCalls(),1);
+});
+
+test('uncertain refresh cannot resend under another key, even after losing the SQL reservation',async t=>{
+  const f=await withPredecessor(t,{refreshMode:'timeout'});
+  await assert.rejects(f.custody.prepareAnonymousRefresh(f.account,f.session,f.rotation),{code:'managed_auth_result_unresolved'});
+  await assert.rejects(f.custody.prepareAnonymousRefresh(f.account,f.session,randomUUID()),{code:'managed_auth_refresh_already_reserved'});
+  await assert.rejects(f.custody.assertAnonymousSession(f.account,f.session),{code:'managed_auth_refresh_unresolved'});
+  const id=await managedRefreshEffectID(f.account,f.session);
+  const record=await (await f.rawJournal('/v1/effects/'+id)).json();
+  assert.equal(record.effect.status,'dispatching');
+  assert.equal(record.effect.descriptor.target.path,'/auth/v1/token');
+  for(const v of [f.session,f.account,f.tokens.refresh_token,f.tokens.session_id])assert(!JSON.stringify(record).includes(v));
+  const row=(await f.bindings()).find(r=>r.operation==='refresh');
+  await f.db.transaction(()=>f.db.run('DELETE FROM managed_auth_bindings WHERE id=?',row.id));
+  await assert.rejects(f.custody.prepareAnonymousRefresh(f.account,f.session,randomUUID()),{code:'managed_auth_result_unresolved'});
+  assert.equal(f.refreshCalls(),1);
+});
+
+for(const mode of ['wrong-session','wrong-user']){
+  test('provider '+mode+' cannot create a replacement binding',async t=>{
+    const f=await withPredecessor(t,{refreshMode:mode});
+    await assert.rejects(f.custody.prepareAnonymousRefresh(f.account,f.session,f.rotation),{code:'managed_auth_result_unresolved'});
+    const row=(await f.bindings()).find(r=>r.operation==='refresh');
+    assert.equal(row.state,'ambiguous');
+    assert.equal(row.ciphertext,null);
+    assert.equal(row.local_session_id,null);
+  });
+}

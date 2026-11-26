@@ -171,3 +171,18 @@ remain in encrypted SQL custody. The fixture models reservation loss while
 leaving the journal intact; it does not certify a hosted restore or provider
 retirement. Refresh rotation, final external disposition/orphan cleanup, and
 application-route wiring are still gated.
+
+Anonymous refresh is qualified in the same synthetic lane. The independent
+dispatch ID is stable for the exact predecessor app session, regardless of
+the client attempt or restored SQL reservation. Refresh must preserve both
+provider identifiers. A locally pending/ambiguous rotation suspends its
+predecessor in this lane. The successor, old-session retirement and old
+ciphertext removal commit together, or none do. A failed commit retains any
+independent retirement fact and cannot authorize the successor.
+
+Qualification does not wire production sign-in. On a SQL restore before the
+refresh reservation existed, the independent roster blocks redispatch; full
+recovery must also reconcile the restored predecessor's access and provider
+disposition before resuming it. The journal currently records dispatch, not
+provider cleanup or permission to resume. Refresh delivery/cancellation and
+orphan identity reconciliation remain release gates.
