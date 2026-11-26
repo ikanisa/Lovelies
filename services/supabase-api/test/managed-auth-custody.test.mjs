@@ -7,6 +7,7 @@ import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.t
 import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-auth-signup-fence.ts';
 import { createApp, createCombinedQualificationHandler, createHandler } from '../src/index.ts';
 import { insertPreparedSession, prepareSession } from '../src/auth.ts';
+import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
 
 async function setup(t,{timeout=false,refreshMode='success',validityMs=180000}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
@@ -365,3 +366,41 @@ test('managed refresh uncertainty returns no app credentials, blocks protected o
   assert.equal((await http.read(prior.access_token)).status,503);
   assert.equal(f.refreshCalls(),1);
 });
+
+for(const loseReply of [false,true]){
+  test('exact provider logout preserves the sibling with '+(loseReply?'an uncertain reply':'confirmed retirement'),async t=>{
+    const f=await withPredecessor(t,{validityMs:3600000}),sibling=randomUUID(),localSibling=randomUUID(),operation=randomUUID();
+    await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[sibling,f.tokens.user_id]);
+    await f.db.transaction(()=>f.appSession(localSibling));
+    let calls=0;
+    const client=new SupabaseManagedAuth('https://fixture.invalid','anonymous-fixture-key','server-fixture-key',
+      async(url,init)=>{
+        calls++;
+        assert.equal(url,'https://fixture.invalid/auth/v1/logout?scope=local');
+        assert.equal(init.method,'POST');
+        assert.equal(init.headers.get('authorization'),'Bearer '+f.tokens.access_token);
+        assert.equal(init.redirect,'manual');
+        // Explicit synthetic provider models local retirement only, against the
+        // credential mapped to the selected provider session.
+        await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1 AND user_id=$2',[f.tokens.session_id,f.tokens.user_id]);
+        if(loseReply)throw Error('synthetic lost provider reply');
+        return new Response(null,{status:204});
+      });
+    const custody=await createSyntheticManagedAuthCustody({...f.config,provider:{...f.config.provider,signOut:access=>client.signOut(access)}});
+    const signOut=()=>custody.retireAnonymousSession(f.account,f.session,operation);
+    if(loseReply)await assert.rejects(signOut(),{code:'managed_auth_logout_unresolved'});
+    else await signOut();
+    await assert.rejects(signOut());
+    assert.equal(calls,1);
+    const providerSessions=(await f.h.engine.query('SELECT id FROM auth.sessions WHERE user_id=$1',[f.tokens.user_id])).rows;
+    assert.deepEqual(Array.from(providerSessions),[{id:sibling}]);
+    const localSessions=await privateRows(f.h,'SELECT id,revoked_at FROM lovelies_private.sessions');
+    assert.ok(Number(localSessions.find(row=>row.id===f.session).revoked_at)>0);
+    assert.equal(localSessions.find(row=>row.id===localSibling).revoked_at,null);
+    const [binding]=await f.bindings();
+    assert.equal(binding.state,loseReply?'retiring':'retired');
+    assert.equal(Boolean(binding.ciphertext),loseReply);
+    assert.equal(Boolean(binding.logout_verified_at),!loseReply);
+    await assert.rejects(custody.assertAnonymousSession(f.account,f.session),{code:'managed_auth_session_invalid'});
+  });
+}

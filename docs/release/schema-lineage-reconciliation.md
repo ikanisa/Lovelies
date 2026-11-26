@@ -266,3 +266,13 @@ qualification includes expired Lovelies access JWTs with still-valid refresh
 authority, replay denial and a lost provider reply. No provider credentials
 are sent to the app. The production wire, recovery/redelivery and cancellation
 protocols are not switched to this route.
+
+Exact anonymous logout is qualified as a test-only custody operation, not a
+serving route. It first commits the app-session retirement, then acquires one
+independent dispatch receipt for that provider session. The GoTrue adapter uses
+local scope, not global sign-out. Acknowledgement plus an inactive exact
+provider predicate releases encrypted custody; ambiguous delivery retains it
+for reconciliation and never reopens local access or dispatches again. The
+synthetic provider fixture confirms a sibling session survives both cases.
+This does not qualify hosted GoTrue, identity deletion, or automated orphan
+cleanup.

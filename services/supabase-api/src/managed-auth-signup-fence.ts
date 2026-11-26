@@ -84,3 +84,7 @@ export async function assertNoManagedRefreshDispatch(journal: RestoreJournalClie
   if(!absent)throw new ApiError(503,'managed_auth_refresh_unresolved');
   await check();
 }
+
+export async function claimManagedLocalLogout(journal:RestoreJournalClient,lineage:Lineage,account:string,session:string,marker:string):Promise<void>{
+  await claim(journal,lineage,await effectID('managed-auth-local-logout-v1',account,session),marker,'/auth/v1/logout');
+}
