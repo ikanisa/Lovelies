@@ -136,3 +136,13 @@ tables before changes, and verify the combined catalog markers before commit.
 These checks reject the competing v15 and drift in required access grants;
 they do not attest that a hosted catalog or CLI migration ledger is current.
 The candidates remain outside `supabase/migrations`.
+
+## Managed sign-in integration checkpoint
+
+The recovered GoTrue adapter is an unwired component. Injected transport
+tests verify exact provider user and session claims, no key-bearing
+redirects, bounded uncertainty, and supported provider calls. The combined
+PostgreSQL lineage independently qualifies narrowly granted boolean
+predicates and rejects direct Auth table and column access. Readiness
+checks use an invalid sentinel, not any real Auth identity. Neither the
+existing API runtime nor the deployed Auth configuration was changed.
