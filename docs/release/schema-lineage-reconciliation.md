@@ -98,6 +98,12 @@ requests and media grants can also be revoked without changing another
 recipient. Exact privacy, global retention, and asset retention holds can
 be reimposed without completing erasure or changing retention deadlines.
 A different active hold is never overwritten, and hold release remains fenced.
+Privacy export replay retires the exact grant and publication and stops the
+matching snapshot from resuming. It disables the flat request's access only
+when it still points to the retired publication; other publications and
+grants are preserved. An unattributed legacy pointer remains fenced instead
+of being treated as retired. Replay does not delete private objects, treat
+cleanup as verified, or rerun the original export callback.
 Paged recovery is limited to 256 receipts and verifies the complete manifest
 and cursor before any replay. Unsupported restrictions,
 a mismatched witness, or an ambiguous typed download stays fenced; other

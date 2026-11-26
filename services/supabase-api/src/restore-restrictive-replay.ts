@@ -2,7 +2,7 @@ import type { SqlConnection } from './database.ts';
 import type { RestoreEventReceipt } from './restore-journal.ts';
 import { ApiError, stable } from './types.ts';
 
-const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started','global-retention-hold-started','asset-retention-hold-started']);
+const supported = new Set(['session-retired','account-authority-retired','consent-withdrawn','profile-retired','device-retired','guardian-approval-retired','sharing-request-retired','media-grant-retired','privacy-hold-started','global-retention-hold-started','asset-retention-hold-started','privacy-export-grant-retired','privacy-export-publication-retired']);
 const unavailable = (): never => { throw new ApiError(503, 'restore_reconciliation_required'); };
 
 /** Intentionally narrow: a plan containing any unsupported restriction leaves
@@ -66,6 +66,36 @@ export async function replayRestrictions(tx: SqlConnection, receipts: readonly R
       if(rows.length&&(rows[0].request_id!==s.request_id||rows[0].owner_id!==s.owner_id||rows[0].recipient_id!==s.recipient_id||rows[0].asset_id!==s.asset_id))return unavailable();
       await tx.query('UPDATE media_grants SET active=0,revoked_at=coalesce(revoked_at,$1) WHERE id=$2 AND request_id=$3 AND owner_id=$4 AND recipient_id=$5 AND asset_id=$6',
         [recorded_at,s.grant_id,s.request_id,s.owner_id,s.recipient_id,s.asset_id]);
+    } else if (event.kind === 'privacy-export-grant-retired') {
+      const [row]=await tx.query<{subject_id:string;request_id:string;session_id:string}>(
+        'SELECT subject_id,request_id,session_id FROM privacy_export_grants WHERE id=$1',[s.grant_id]);
+      if(row&&(row.subject_id!==s.account_id||row.request_id!==s.request_id||row.session_id!==s.session_id))return unavailable();
+      await tx.query('UPDATE privacy_export_grants SET consumed_at=coalesce(consumed_at,$1) WHERE id=$2 AND subject_id=$3 AND request_id=$4 AND session_id=$5',
+        [recorded_at,s.grant_id,s.account_id,s.request_id,s.session_id]);
+    } else if (event.kind === 'privacy-export-publication-retired') {
+      const [request]=await tx.query<{subject_id:string;request_type:string;export_key:string|null}>(
+        'SELECT subject_id,request_type,export_key FROM privacy_requests WHERE id=$1',[s.request_id]);
+      if(request&&(request.subject_id!==s.account_id||request.request_type!=='export'))return unavailable();
+      const [publication]=await tx.query<{subject_id:string;request_id:string;object_key:string}>(
+        'SELECT subject_id,request_id,object_key FROM privacy_exports WHERE id=$1',[s.publication_id]);
+      if(publication){
+        if(!request||publication.subject_id!==s.account_id||publication.request_id!==s.request_id)return unavailable();
+        const [snapshot]=await tx.query<{subject_id:string;request_id:string}>(
+          'SELECT subject_id,request_id FROM privacy_export_snapshots WHERE id=$1',[s.publication_id]);
+        if(snapshot&&(snapshot.subject_id!==s.account_id||snapshot.request_id!==s.request_id))return unavailable();
+        await tx.query("UPDATE privacy_exports SET status='retired' WHERE id=$1",[s.publication_id]);
+        await tx.query("UPDATE privacy_export_snapshots SET status='retired' WHERE id=$1",[s.publication_id]);
+        // The flat export path also reads the request directly. Remove only
+        // the pointer to this publication; preserve a replacement and all
+        // evidence about physical objects, which replay never deletes.
+        await tx.query('UPDATE privacy_requests SET export_expires_at=NULL WHERE id=$1 AND export_key=$2',[s.request_id,publication.object_key]);
+      }else if(request?.export_key){
+        // A dangling or legacy-only pointer cannot be attributed to the
+        // retired publication without its row. Do not reopen access.
+        const [replacement]=await tx.query('SELECT id FROM privacy_exports WHERE object_key=$1 AND subject_id=$2 AND request_id=$3',
+          [request.export_key,s.account_id,s.request_id]);
+        if(!replacement)return unavailable();
+      }
     } else if (event.kind === 'privacy-hold-started') {
       const rows=await tx.query<{subject_id:string;legal_hold:number;restore_hold_episode_id:string|null}>(
         'SELECT subject_id,legal_hold,restore_hold_episode_id FROM privacy_requests WHERE id=$1',[s.request_id]);

@@ -6,7 +6,7 @@ import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { downloadReservationInput } from '../../restore-journal/test/download-issuance.fixture.mjs';
 import { env, event } from '../../restore-journal/test/fixtures.mjs';
 
-async function combined(t,{sessions=false,face=false,guardian=false,sharing=false,privacy=false,retention=false}={}) {
+async function combined(t,{sessions=false,face=false,guardian=false,sharing=false,privacy=false,retention=false,beforeBridge}={}) {
   const f = await fixture(t);
   f.target = await seedAccount(f.h);
   if(sessions){
@@ -82,6 +82,7 @@ async function combined(t,{sessions=false,face=false,guardian=false,sharing=fals
         VALUES($1,50000,70000,1)`,[f.asset]);
     });
   }
+  if(beforeBridge)await beforeBridge(f);
   await f.h.engine.exec(`CREATE SCHEMA auth;
     CREATE TABLE auth.users(id uuid PRIMARY KEY,is_anonymous boolean,deleted_at timestamptz,banned_until timestamptz);
     CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid REFERENCES auth.users(id),not_after timestamptz,created_at timestamptz)`);
@@ -320,4 +321,78 @@ test('global and asset retention replay takes new holds without changing deadlin
   await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
   assert.equal((await assetRows())[0].restore_hold_episode_id,asset);
   assert.equal((await f.journal.lookup(op.operation_id)).status,'pending');
+});
+
+async function privacyExportFixture(t,pointer='synthetic/old') {
+  const request=randomUUID(),publication=randomUUID(),replacement=randomUUID(),grant=randomUUID(),otherGrant=randomUUID();
+  const f=await combined(t,{sessions:true,beforeBridge: f=>asBackend(f.h.engine,async()=>{
+    await f.h.engine.query(`INSERT INTO lovelies_private.privacy_requests
+      (id,subject_id,requested_by,request_type,status,created_at,expires_at,export_key,export_sha256,export_bytes,export_expires_at)
+      VALUES($1,$2,$2,'export','completed',1,10000,$3,'fixture-digest',1,9000)`,[request,f.target,pointer]);
+    await f.h.engine.query(`INSERT INTO lovelies_private.privacy_exports
+      (id,request_id,subject_id,object_key,sha256,bytes,expires_at,status,created_at)
+      VALUES($1,$3,$4,'synthetic/old','fixture-digest',1,9000,'published',10),
+      ($2,$3,$4,'synthetic/new','fixture-digest',1,9000,'published',20)`,[publication,replacement,request,f.target]);
+    await f.h.engine.query(`INSERT INTO lovelies_private.privacy_export_grants
+      (id,request_id,subject_id,session_id,token_hash,expires_at,created_at)
+      VALUES($1,$3,$4,$5,'fixture-grant',9000,10),
+      ($2,$3,$4,$6,'fixture-other-grant',9000,20)`,[grant,otherGrant,request,f.target,f.session,f.otherSession]);
+  })});
+  await f.db.transaction(()=>f.db.run(`INSERT INTO privacy_export_snapshots
+      (id,request_id,subject_id,generated_at,status,hash_state_json,chain_sha256,expires_at)
+      VALUES(?,?,?,10,'building','{}',repeat('0',64),9000)`,publication,request,f.target));
+  f.marker=(await f.journal.control()).marker;
+  return {...f,request,publication,replacement,grant,otherGrant,
+    publicationFact:event('privacy-export-publication-retired',{account_id:f.target,request_id:request,publication_id:publication}),
+    grantFact:event('privacy-export-grant-retired',{account_id:f.target,request_id:request,grant_id:grant,session_id:f.session}),
+  };
+}
+
+test('privacy export rollback recovers both retirements from the actual SQL transaction',async t=>{
+  const f=await privacyExportFixture(t),op=intent();let callbacks=0;
+  f.faults.beforeCommit=true;
+  await assert.rejects(f.db.transaction(async()=>{
+    callbacks++;
+    await f.db.run('UPDATE privacy_export_grants SET consumed_at=? WHERE id=?',30,f.grant);
+    await f.db.run("UPDATE privacy_exports SET status='retired' WHERE id=?",f.publication);
+  },op));
+  assert.deepEqual((await f.journal.lookup(op.operation_id)).plan.events.map(({kind})=>kind).sort(),
+    ['privacy-export-grant-retired','privacy-export-publication-retired']);
+  await f.db.all('SELECT id FROM accounts');
+  const publications=await privateRows(f.h,'SELECT object_key,status FROM lovelies_private.privacy_exports ORDER BY created_at');
+  assert.deepEqual(publications,[{object_key:'synthetic/old',status:'retired'},{object_key:'synthetic/new',status:'published'}]);
+  const grants=await privateRows(f.h,'SELECT consumed_at FROM lovelies_private.privacy_export_grants ORDER BY created_at');
+  assert.ok(Number(grants[0].consumed_at)>0);
+  assert.equal(grants[1].consumed_at,null);
+  assert.deepEqual(await privateRows(f.h,'SELECT status,export_key,export_expires_at FROM lovelies_private.privacy_requests'),
+    [{status:'completed',export_key:'synthetic/old',export_expires_at:null}]);
+  assert.deepEqual(await privateRows(f.h,'SELECT status FROM lovelies_private.privacy_export_snapshots'),[{status:'retired'}]);
+  assert.deepEqual(await privateRows(f.h,'SELECT id FROM lovelies_private.cleanup_intents'),[]);
+  assert.equal((await f.journal.lookup(op.operation_id)).status,'recovered');
+  assert.equal(callbacks,1);
+});
+
+test('recovering an older publication preserves a replacement; conflicting grant scope rolls back the plan',async t=>{
+  const f=await privacyExportFixture(t,'synthetic/new');
+  await prepare(f,[f.publicationFact]);
+  await f.db.all('SELECT id FROM accounts');
+  const requestRows=()=>privateRows(f.h,'SELECT export_key,export_expires_at FROM lovelies_private.privacy_requests');
+  assert.deepEqual((await requestRows()).map(r=>[r.export_key,Number(r.export_expires_at)]),[['synthetic/new',9000]]);
+  const op=intent([retirement(f.target),event('privacy-export-grant-retired',{...f.grantFact.scope,session_id:f.otherSession})]);
+  const expected=(await f.journal.control()).marker;
+  await f.journal.prepare({version:1,project_id:env.SUPABASE_PROJECT_ID,expected,...op});
+  await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
+  assert.equal((await accounts(f))[0].disabled_at,null);
+  assert.equal((await f.journal.lookup(op.operation_id)).status,'pending');
+  assert.deepEqual(await privateRows(f.h,'SELECT consumed_at FROM lovelies_private.privacy_export_grants ORDER BY created_at'),
+    [{consumed_at:null},{consumed_at:null}]);
+});
+
+test('a missing publication cannot silently clear a legacy-only export pointer',async t=>{
+  const f=await privacyExportFixture(t,'synthetic/legacy');
+  const op=await prepare(f,[event('privacy-export-publication-retired',{...f.publicationFact.scope,publication_id:randomUUID()})]);
+  await assert.rejects(f.db.all('SELECT id FROM accounts'),{code:'restore_reconciliation_required'});
+  assert.equal((await f.journal.lookup(op.plan.operation_id)).status,'pending');
+  assert.deepEqual(await facts(f),[]);
+  assert.equal((await privateRows(f.h,'SELECT export_key FROM lovelies_private.privacy_requests'))[0].export_key,'synthetic/legacy');
 });
