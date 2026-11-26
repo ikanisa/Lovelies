@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test": "node --experimental-transform-types --test --test-concurrency=1 test/*.test.mjs",
     "check": "node ../../scripts/check-service-source.mjs restore-journal",
     "build": "pnpm check",
     "build:cloudflare-legacy": "wrangler deploy --dry-run --outdir ../../verification/restore-journal/worker-build",

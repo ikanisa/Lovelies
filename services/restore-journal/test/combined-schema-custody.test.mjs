@@ -5,7 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { migrationLineages } from '../../supabase-api/test/consolidation/migration-lineages.mjs';
 import { createNativeCustodyFixture } from './native-custody-fixture.mjs';
 import { createPostgresStorage } from '../src/postgres-storage.mjs';
-import { bootstrapControl, prepareOperation, acknowledgeOperation, lookupOperation } from '../src/operations.mjs';
+import { bootstrapControl, prepareOperation, acknowledgeOperation, lookupOperation, handleOperationRequest } from '../src/operations.mjs';
+import { RestoreJournalClient } from '../../supabase-api/src/restore-journal.ts';
+import { env, event } from './fixtures.mjs';
 import { PROJECT_ID } from '../src/journal.mjs';
 import { downloadReservationInput } from './download-issuance.fixture.mjs';
 
@@ -41,6 +43,23 @@ test('standalone PostgreSQL preserves typed journal receipts through the combine
     assert.equal(Number(version.rows[0].v),21);
     await journal.health();
     assert.deepEqual(await lookupOperation(journal,input.operation_id),settled);
+    const client = new RestoreJournalClient('https://journal.invalid', env.RESTORE_JOURNAL_TOKEN, {
+      fetcher: async (url, init) => handleOperationRequest(new Request(url, init), env, journal),
+    });
+    const manifest = await client.prepare({
+      ...base, operation_id:randomUUID(), input_hash:'a'.repeat(64),
+      expected:settled.control.marker, allocations:{}, events:Array.from({length:33},()=>event()),
+    });
+    assert.equal(manifest.plan.version,2);
+    const committed = await client.acknowledge(manifest.plan.operation_id,manifest.plan_hash,manifest.plan.next);
+    assert.equal(committed.status,'committed');
+    assert.equal(committed.plan.next.cursor.sequence,33);
+    // A different journal protocol advances the head without changing the
+    // typed historical outcome or turning it into an authorization token.
+    const historical = await lookupOperation(journal,input.operation_id);
+    assert.deepEqual(historical.operation,settled.operation);
+    assert.deepEqual(historical.control.marker,manifest.plan.next);
+
     await pg.exec('SET ROLE lovelies_api');
     try { await assert.rejects(pg.query('SELECT * FROM restore_journal.kv'), error => error.code === '42501'); }
     finally { await pg.exec('RESET ROLE'); }
