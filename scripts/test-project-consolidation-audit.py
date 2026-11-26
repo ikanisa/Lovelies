@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline synthetic Git fixtures for the source-history audit, not app tests."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -76,6 +77,30 @@ class AuditTests(unittest.TestCase):
         result = self.audit(main, self.base)
         self.assertTrue(result['candidate_ancestor_of_main'])
         self.assertTrue(result['textual_merge_clean'])
+
+    def test_manifest_uses_pinned_tree_not_dirty_working_copy(self):
+        migration = self.repo / 'supabase/migrations/0001_baseline.sql'
+        migration.parent.mkdir(parents=True)
+        migration.write_text('create table fixture (id integer);\n')
+        main = self.commit('pin migration')
+        expected_blob = self.git('rev-parse', f'{main}:supabase/migrations/0001_baseline.sql')
+
+        migration.write_text('create table fixture (id text);\n')
+        self.git('add', 'supabase/migrations/0001_baseline.sql')
+        migration.write_text('create table fixture (id bigint);\n')
+        (migration.parent / '0002_untracked.sql').write_text('select 1;\n')
+        report = self.audit(main, self.base)
+        manifest = self.root / 'evidence/source-manifest.json'
+        self.assertEqual(report['source_manifest_sha256'],
+                         hashlib.sha256(manifest.read_bytes()).hexdigest())
+        inventory = json.loads(manifest.read_text())
+        main_entries = {entry['path']: entry for entry in inventory['main']['entries']}
+        self.assertEqual(main_entries['supabase/migrations/0001_baseline.sql']['git_object_sha1'],
+                         expected_blob)
+        self.assertNotIn('supabase/migrations/0002_untracked.sql', main_entries)
+        self.assertEqual(migration.read_text(), 'create table fixture (id bigint);\n')
+        self.assertEqual(self.git('show', ':supabase/migrations/0001_baseline.sql'),
+                         'create table fixture (id text);')
 
     def test_rejects_non_sha_and_in_tree_output(self):
         with self.assertRaises(ValueError):
