@@ -48,6 +48,7 @@ export interface SqlConnection {
 export interface DatabaseFence {
   reconcile?(connection:SqlConnection):Promise<void>;
   enter(connection:SqlConnection):Promise<unknown>;
+  checkIntent?(connection:SqlConnection,admission:unknown,intent:unknown):Promise<void>;
   lineage(admission:unknown):DatabaseLineage;
   prepare(connection:SqlConnection,admission:unknown,intent?:unknown):Promise<unknown>;
   committed(connection:SqlConnection,prepared:unknown):Promise<void>;
@@ -207,6 +208,8 @@ export class PostgresDatabase implements Database {
         let admission:unknown;
         try{admission=await this.fence?.enter(connection);this.admitInvocation(admission);this.transactions.getStore()!.admission=admission;}
         catch(error){const frame=this.invocations.getStore();if(frame)frame.failed=true;throw error;}
+        if(!readOnly&&this.fence)await connection.query("SELECT set_config('lovelies.writer_protocol','2',true)",[]);
+        if(intent!==undefined)await this.fence?.checkIntent?.(connection,admission,intent);
         const value=await callback(restore);
         this.assertInvocation();
         const manifest=await collector.seal(intent);

@@ -140,6 +140,6 @@ async function seedAccount(h, id = randomUUID()) {
   await asBackend(h.engine, () => h.engine.query('INSERT INTO lovelies_private.accounts(id,name,created_at) VALUES($1,$2,$3)', [id, 'Preserved synthetic account', 1_000]));
   return id;
 }
-const userSql = trace => trace.filter(value => value.kind === 'sql' && !/^(SET TRANSACTION READ ONLY|SELECT pg_advisory_xact_lock\(|SET LOCAL ROLE |SET LOCAL search_path |SELECT project_id,database_id,incarnation_id,checkpoint_revision,checkpoint_hash,journal_sequence,journal_hash,last_operation_id,last_plan_hash,last_disposition,last_receipt_hash FROM restore_control WHERE singleton=1|UPDATE restore_control SET)/.test(value.sql));
+const userSql = trace => trace.filter(value => value.kind === 'sql' && !/^(SET TRANSACTION READ ONLY|SELECT set_config\('lovelies\.writer_protocol','2',true\)|SELECT\s+to_regclass\('lovelies_private\.restore_(?:recovered_operations|transaction_facts)'\)|SELECT pg_advisory_xact_lock\(|SET LOCAL ROLE |SET LOCAL search_path |SELECT project_id,database_id,incarnation_id,checkpoint_revision,checkpoint_hash,journal_sequence,journal_hash,last_operation_id,last_plan_hash,last_disposition,last_receipt_hash FROM restore_control WHERE singleton=1|UPDATE restore_control SET)/.test(value.sql));
 
 export { folder,migration,baselineNames,input,numberRows,digest,unavailable,readOnly,asBackend,rawRows,privateRows,rowCount,controlRow,installMarker,databaseConnection,fixture,intent,insertAccount,seedAccount,userSql };

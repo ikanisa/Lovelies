@@ -1,13 +1,16 @@
+import { restoreCapturedRestrictionID } from './restore-transaction.ts';
+import { restrictionManifest } from './restore-manifest.ts';
+import { replayRestrictions } from './restore-restrictive-replay.ts';
 import { ApiError, digest, stable } from './types.ts';
 import { verifyDownloadDescriptor, verifyDownloadSeal, type DownloadKeyConfiguration } from './download-v2-contract.ts';
 import { assertDownloadAbsent, bindDownloadProof, loadDownloadProof, writeDownloadEvidence } from './download-v2-persistence.ts';
 import type { DatabaseFence, DatabaseLineage, SqlConnection } from './database.ts';
 import {
-  RESTORE_PROJECT_ID, validateRestoreMarker, validateRestoreOperationInput,
-  type RestoreJournalClient, type RestoreMarker, type RestoreOperationInput, type RestoreOperationRecord,
+  RESTORE_PROJECT_ID, validateRestoreMarker, validateRestoreOperationInput, validateRestoreRestrictionEvent,
+  type RestoreJournalClient, type RestoreMarker, type RestoreOperationInput, type RestoreOperationRecord, type RestoreEventReceipt,
 } from './restore-journal.ts';
 
-type JournalPort=Pick<RestoreJournalClient,'control'|'admission'|'prepare'|'lookup'|'acknowledge'> & Partial<Pick<RestoreJournalClient,'prepareDownload'|'settleDownload'>>;
+type JournalPort=Pick<RestoreJournalClient,'control'|'admission'|'prepare'|'lookup'|'acknowledge'> & Partial<Pick<RestoreJournalClient,'prepareDownload'|'settleDownload'|'acknowledgeRecovery'|'restrictionPage'|'finishPreparation'>>;
 export type RestoreTransactionIntent=Omit<RestoreOperationInput,'version'|'project_id'|'expected'>;
 type ControlRow={project_id:string;database_id:string;incarnation_id:string;checkpoint_revision:number;checkpoint_hash:string;
   journal_sequence:number;journal_hash:string;last_operation_id:string|null;last_plan_hash:string|null;last_disposition:'issued'|'not_issued'|null;last_receipt_hash:string|null};
@@ -18,9 +21,9 @@ const columns='project_id,database_id,incarnation_id,checkpoint_revision,checkpo
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const hash=/^[0-9a-f]{64}$/;
 
-/** Transaction integration, not a recovery controller. A pending operation with
- * no matching committed PG marker is unavailable; it never reruns its callback,
- * assumes an abort, bootstraps a row or fabricates replay/cleanup clearance. */
+/** Transaction integration, not a full restore controller. Reconcile exact
+ * committed markers or a bounded deny-only replay; never rerun the original
+ * callback, bootstrap a binding or fabricate replay/cleanup clearance. */
 export class RestoreDatabaseFence implements DatabaseFence{
   private readonly admissions=new WeakSet<object>();
   private readonly lineages=new WeakMap<object,DatabaseLineage>();
@@ -37,6 +40,95 @@ export class RestoreDatabaseFence implements DatabaseFence{
     const marker=validateRestoreMarker({database_id:row.database_id,incarnation_id:row.incarnation_id,
       checkpoint:{revision:row.checkpoint_revision,hash:row.checkpoint_hash},cursor:{sequence:row.journal_sequence,hash:row.journal_hash}});
     return {row,marker};
+  }
+  private async recoveryWitness(tx:SqlConnection,id:string){
+    const relations=await tx.query<{witness:boolean;replay:boolean}>(`SELECT
+      to_regclass('lovelies_private.restore_recovered_operations') IS NOT NULL AS witness,
+      to_regclass('lovelies_private.restore_replay_facts') IS NOT NULL AS replay`,[]);
+    if(relations.length!==1||relations[0].witness!==relations[0].replay)return unavailable();
+    if(!relations[0].witness)return {enabled:false,row:undefined};
+    const rows=await tx.query<{input_hash:string;plan_hash:string;outcome:string}>(
+      'SELECT input_hash,plan_hash,outcome FROM restore_recovered_operations WHERE operation_id=$1',[id]);
+    if(rows.length>1)return unavailable();
+    return {enabled:true,row:rows[0]};
+  }
+  async checkIntent(tx:SqlConnection,rawAdmission:unknown,intent:unknown):Promise<void>{
+    if(!rawAdmission||typeof rawAdmission!=='object'||!this.admissions.has(rawAdmission)||!intent||typeof intent!=='object'||Array.isArray(intent))return unavailable();
+    // Keep the legacy v15 intent path unchanged when the combined tables are absent.
+    const fields=intent as Record<string,unknown>;
+    if(typeof fields.operation_id!=='string'||!uuid.test(fields.operation_id)||typeof fields.input_hash!=='string'||!hash.test(fields.input_hash))return;
+    await this.refuseRecoveredIntent(tx,fields.operation_id,fields.input_hash);
+  }
+  private async refuseRecoveredIntent(tx:SqlConnection,id:string,inputHash:string):Promise<void>{
+    const {row}=await this.recoveryWitness(tx,id);
+    if(!row)return;
+    if(row.input_hash!==inputHash)throw new ApiError(409,'operation_key_conflict');
+    throw new ApiError(410,'operation_retired_by_recovery');
+  }
+  private async collectRestrictions(tx:SqlConnection,input:RestoreOperationInput):Promise<RestoreOperationInput>{
+    const tables=await tx.query<{present:boolean}>(`SELECT to_regclass('lovelies_private.restore_transaction_facts') IS NOT NULL AS present`,[]);
+    if(tables.length!==1)return unavailable();
+    if(!tables[0].present)return input;
+    const captured=await tx.query<{kind:string;scope_json:string}>(
+      'SELECT kind,scope_json FROM restore_transaction_facts WHERE transaction_id=txid_current()::text ORDER BY id LIMIT 257',[]);
+    if(!captured.length)return input;
+    if(input.download||captured.length>256)return unavailable();
+    const events=[...input.events], seen=new Set(events.map(event=>stable({kind:event.kind,scope:event.scope})));
+    for(const fact of captured){
+      let scope:Record<string,string>;
+      try{scope=JSON.parse(fact.scope_json);}catch{return unavailable();}
+      const key=stable({kind:fact.kind,scope});
+      if(seen.has(key))continue;
+      const event=validateRestoreRestrictionEvent({version:1,project_id:RESTORE_PROJECT_ID,
+        operation_id:await restoreCapturedRestrictionID(input.operation_id,fact.kind,scope),kind:fact.kind,scope});
+      events.push(event);seen.add(key);
+    }
+    if(events.length>256)return unavailable();
+    const result=validateRestoreOperationInput({...input,events},{manifest:true});
+    await tx.query('DELETE FROM restore_transaction_facts WHERE transaction_id=txid_current()::text',[]);
+    return result;
+  }
+  private async advanceRestrictedAbort(tx:SqlConnection,current:Admission,operation:RestoreOperationRecord):Promise<void>{
+    const plan=operation.plan;
+    if(plan.download||!this.journal.acknowledgeRecovery)return unavailable();
+    const receipts:RestoreEventReceipt[]=plan.version===1?[...plan.receipts]:[];
+    if(plan.version===2){
+      const count=plan.event_manifest.count;
+      if(!this.journal.restrictionPage||count<1||count>256)return unavailable();
+      let cursor=plan.expected.cursor;
+      while(cursor.sequence<plan.next.cursor.sequence){
+        const page=await this.journal.restrictionPage(cursor,plan.next.cursor);
+        if(!page.length||page.length>32||receipts.length+page.length>count)return unavailable();
+        for(const row of page){
+          if(row.sequence!==cursor.sequence+1||row.previous_hash!==cursor.hash||row.recorded_at!==plan.prepared_at)return unavailable();
+          receipts.push(row);cursor={sequence:row.sequence,hash:row.hash};
+        }
+      }
+      if(receipts.length!==count||!equal(cursor,plan.next.cursor))return unavailable();
+      const base=validateRestoreOperationInput({version:1,project_id:plan.project_id,operation_id:plan.operation_id,
+        input_hash:plan.input_hash,expected:plan.expected,allocations:plan.allocations,events:receipts.map(row=>row.event)},{manifest:true});
+      if(!equal((await restrictionManifest(base)).header.event_manifest,plan.event_manifest))return unavailable();
+    }
+    await replayRestrictions(tx,receipts);
+    await tx.query(`INSERT INTO restore_recovered_operations(operation_id,input_hash,plan_hash,outcome,recovered_at)
+      VALUES($1,$2,$3,'restricted-abort',$4)`,[plan.operation_id,plan.input_hash,operation.plan_hash,plan.prepared_at]);
+    const next=plan.next;
+    const result=await tx.query<{singleton:number}>(`UPDATE restore_control SET checkpoint_revision=$1,checkpoint_hash=$2,
+      journal_sequence=$3,journal_hash=$4,last_operation_id=$5,last_plan_hash=$6,last_disposition=NULL,last_receipt_hash=NULL
+      WHERE singleton=1 AND database_id=$7 AND incarnation_id=$8 AND checkpoint_revision=$9 AND checkpoint_hash=$10
+        AND journal_sequence=$11 AND journal_hash=$12 RETURNING singleton`,[next.checkpoint.revision,next.checkpoint.hash,next.cursor.sequence,
+        next.cursor.hash,plan.operation_id,operation.plan_hash,current.marker.database_id,current.marker.incarnation_id,
+        current.marker.checkpoint.revision,current.marker.checkpoint.hash,current.marker.cursor.sequence,current.marker.cursor.hash]);
+    if(result.length!==1||result[0].singleton!==1)return unavailable();
+  }
+  private async acknowledgeRecovered(tx:SqlConnection,current:Admission,operation:RestoreOperationRecord):Promise<boolean>{
+    if(operation.plan.download)return false;
+    const {row}=await this.recoveryWitness(tx,operation.plan.operation_id);
+    if(!row)return false;
+    if(row.outcome!=='restricted-abort'||row.input_hash!==operation.plan.input_hash||row.plan_hash!==operation.plan_hash||
+       current.row.last_disposition!==null||current.row.last_receipt_hash!==null||!this.journal.acknowledgeRecovery)return unavailable();
+    await this.journal.acknowledgeRecovery(operation);
+    return true;
   }
   private async acknowledge(connection:SqlConnection,current:Admission,operation:RestoreOperationRecord):Promise<void>{
     if(operation.plan.download){
@@ -63,8 +155,31 @@ export class RestoreDatabaseFence implements DatabaseFence{
       await tx.query('SET LOCAL search_path TO lovelies_private, pg_catalog',[]);
       const control=await this.journal.control();
       if(control.state!=='pending'||!control.pending_operation_id)return;
-      const operation=await this.journal.lookup(control.pending_operation_id);
-      if(!operation||operation.plan.version!==1||!operation.plan.download)return;
+      let operation=await this.journal.lookup(control.pending_operation_id);
+      if(!operation)return unavailable();
+      if(!operation.plan.download){
+        const witness=await this.recoveryWitness(tx,operation.plan.operation_id);
+        if(!witness.enabled)return;
+        if(!equal(control.marker,operation.plan.expected))return unavailable();
+        const current=await this.local(tx);
+        if(operation.status==='preparing'){
+          if(!equal(current.marker,operation.plan.expected)||witness.row||operation.plan.version!==2||
+             operation.plan.event_manifest.count<1||operation.plan.event_manifest.count>256||!this.journal.finishPreparation)return unavailable();
+          const next=await this.journal.finishPreparation(operation);
+          if(next.plan_hash!==operation.plan_hash||!equal(next.plan,operation.plan))return unavailable();
+          operation=next;
+        }
+        if(operation.status!=='pending')return unavailable();
+        if(equal(current.marker,operation.plan.expected)){
+          if(witness.row)return unavailable();
+          await this.advanceRestrictedAbort(tx,current,operation);
+        }else if(!equal(current.marker,operation.plan.next)||current.row.last_operation_id!==operation.plan.operation_id||current.row.last_plan_hash!==operation.plan_hash){
+          await this.journal.admission(current.marker);return unavailable();
+        }
+        reserved=operation;
+        return;
+      }
+      if(operation.plan.version!==1)return unavailable();
       if(operation.status!=='pending'||!equal(control.marker,operation.plan.expected))return unavailable();
       await verifyDownloadDescriptor(operation.plan.download,operation.plan);
       const current=await this.local(tx);
@@ -97,10 +212,10 @@ export class RestoreDatabaseFence implements DatabaseFence{
       await tx.query('SET LOCAL ROLE lovelies_api',[]);await tx.query('SET LOCAL search_path TO lovelies_private, pg_catalog',[]);
       const current=await this.local(tx),op=reserved!;
       if(equal(current.marker,op.plan.next)&&current.row.last_operation_id===op.plan.operation_id&&current.row.last_plan_hash===op.plan_hash){
-        await this.acknowledge(tx,current,op);return;
+        if(!await this.acknowledgeRecovered(tx,current,op))await this.acknowledge(tx,current,op);return;
       }
       const prior=await this.journal.lookup(op.plan.operation_id);
-      if(prior?.status==='committed'&&equal(prior.plan,op.plan)&&prior.plan_hash===op.plan_hash&&
+      if((prior?.status==='committed'||!op.plan.download&&prior?.status==='recovered')&&equal(prior.plan,op.plan)&&prior.plan_hash===op.plan_hash&&
         current.marker.database_id===op.plan.next.database_id&&current.marker.incarnation_id===op.plan.next.incarnation_id&&
         current.marker.checkpoint.revision>op.plan.next.checkpoint.revision){await this.journal.admission(current.marker);return;}
       await this.journal.admission(current.marker);return unavailable();
@@ -115,7 +230,7 @@ export class RestoreDatabaseFence implements DatabaseFence{
       if(prior?.status==='pending'&&prior.plan_hash===admission.row.last_plan_hash&&equal(prior.plan.next,admission.marker)){
         // COMMIT may have succeeded before its result/ack was lost. Only the
         // exact atomic PG marker + operation/hash can reconcile that commit.
-        await this.acknowledge(connection,admission,prior);
+        if(!await this.acknowledgeRecovered(connection,admission,prior))await this.acknowledge(connection,admission,prior);
       }
     }
     await this.journal.admission(admission.marker);
@@ -156,7 +271,8 @@ export class RestoreDatabaseFence implements DatabaseFence{
     const operationId=crypto.randomUUID();
     const intent=rawIntent===undefined?{operation_id:operationId,input_hash:await digest('lovelies-database-mutation-v1:'+operationId),allocations:{},events:[]}:rawIntent;
     if(!intent||typeof intent!=='object'||Array.isArray(intent)||!['allocations,events,input_hash,operation_id','allocations,download,events,input_hash,operation_id'].includes(Object.keys(intent).sort().join(',')))return unavailable();
-    const input=validateRestoreOperationInput({version:1,project_id:RESTORE_PROJECT_ID,...intent,expected:admission.marker});
+    const input=await this.collectRestrictions(connection,validateRestoreOperationInput({version:1,project_id:RESTORE_PROJECT_ID,...intent,expected:admission.marker}));
+    if(rawIntent!==undefined)await this.refuseRecoveredIntent(connection,input.operation_id,input.input_hash);
     if(input.download)await verifyDownloadDescriptor(input.download,input);
     const operation=input.download ? await this.journal.prepareDownload?.(input) : await this.journal.prepare(input);
     if(!operation)return unavailable();
@@ -178,6 +294,7 @@ export class RestoreDatabaseFence implements DatabaseFence{
     this.reservations.delete(raw);const operation=raw as RestoreOperationRecord;
     const current=await this.local(connection),next=operation.plan.next;
     if(equal(current.marker,next)&&current.row.last_operation_id===operation.plan.operation_id&&current.row.last_plan_hash===operation.plan_hash){
+      if(!operation.plan.download&&(await this.recoveryWitness(connection,operation.plan.operation_id)).row)return unavailable();
       await this.acknowledge(connection,current,operation);return;
     }
     // Another pool can reconcile this exact commit and advance before the

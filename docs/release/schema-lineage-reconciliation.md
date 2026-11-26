@@ -70,3 +70,27 @@ download fenced) across recovery; explicitly clear stale typed disposition
 fields when advancing an untyped marker. Qualify those cases with PostgreSQL
 transactions and injected lost-acknowledgement tests before enabling the
 combined runtime. Android and iOS changes are not part of this checkpoint.
+
+## API transaction and recovery checkpoint
+
+The database fence now treats a known committed marker differently from a
+restricted rollback. If PostgreSQL had committed and only the journal reply
+was lost, it settles the existing committed write. If PostgreSQL rolled back
+and the independent journal has an exact pending plan, the combined-schema
+lane can replay supported restrictive facts only. A replay witness, the
+restrictive changes and the next checkpoint commit together; the independent
+journal is acknowledged afterwards. An explicit repeat of a recovered
+operation ID stops before business SQL and is not reported as a committed write.
+Typed download settlement remains separate and requires its original proof.
+
+An inline or manifest plan can replay exact account-authority and session
+retirements. Paged recovery is limited to 256 receipts and verifies the
+complete manifest and cursor before any replay. Unsupported restrictions,
+a mismatched witness, or an ambiguous typed download stays fenced; other
+domains are not silently dropped or replayed. The write adapter captures
+validated PostgreSQL restrictions in the same transaction and checks the
+journal before persisting its marker.
+
+The active v15 API gate is unchanged. This checkpoint qualifies the
+transaction adapter against the combined schema; it does not enable the
+full combined API, qualify every restriction kind, or publish a migration.

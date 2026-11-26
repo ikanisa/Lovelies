@@ -205,11 +205,12 @@ test('same-version PostgreSQL snapshot rollback quarantines independently and de
   assert.equal(await rowCount(f.h, 'accounts'), 1); assert.equal(await rowCount(f.h, 'job_queue'), 0);
 });
 
-test('missing control row/table fail before journal or business SQL and never bootstrap or seed themselves', async t => {
+test('missing control row/table fail before admission or business SQL and never bootstrap or seed themselves', async t => {
   const f = await fixture(t, { seed: false });
   for (const operation of [() => f.db.one('SELECT count(*) AS n FROM accounts'), () => insertAccount(f.db, randomUUID()),
     () => f.queue.send({ category: 'photo', payload: { asset_id: randomUUID() } })]) await assert.rejects(operation, unavailable);
-  assert.equal(await rowCount(f.h, 'restore_control'), 0); assert.equal(f.trace.filter(value => value.kind === 'journal').length, 0);
+  assert.equal(await rowCount(f.h, 'restore_control'), 0);
+  assert.deepEqual(f.trace.filter(value => value.kind === 'journal').map(value=>value.path), ['/v1/control','/v1/control','/v1/control']);
   assert.deepEqual(userSql(f.trace), []);
   await f.h.engine.exec('DROP TABLE lovelies_private.restore_control');
   await assert.rejects(() => f.db.one('SELECT count(*) AS n FROM accounts'), unavailable);
@@ -266,7 +267,10 @@ test('additive v12 preserves all v11 data/protection and creates one empty force
     finally { await h.engine.exec('RESET ROLE'); }
   }
   const marker = { database_id: randomUUID(), incarnation_id: randomUUID(), checkpoint: { revision: 0, hash: 'a'.repeat(64) }, cursor: { sequence: 0, hash: '0'.repeat(64) } };
-  await installMarker(h, marker); const initial = await controlRow(h);
+  await asBackend(h.engine, () => h.engine.query(`INSERT INTO lovelies_private.restore_control
+    (singleton,project_id,database_id,incarnation_id,checkpoint_revision,checkpoint_hash,journal_sequence,journal_hash)
+    VALUES(1,$1,$2,$3,0,$4,0,$5)`,[RESTORE_PROJECT_ID,marker.database_id,marker.incarnation_id,marker.checkpoint.hash,marker.cursor.hash]));
+  const initial = await controlRow(h);
   for (const [column, value] of [['singleton', 2], ['project_id', 'foreign-project'], ['database_id', 'not-a-uuid'], ['incarnation_id', 'not-a-uuid'],
     ['checkpoint_revision', -1], ['checkpoint_revision', 9007199254740992], ['checkpoint_hash', 'bad-hash'], ['journal_sequence', -1],
     ['journal_sequence', 9007199254740992], ['journal_hash', 'bad-hash'], ['last_operation_id', randomUUID()], ['last_plan_hash', 'b'.repeat(64)]]) {

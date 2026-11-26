@@ -49,6 +49,11 @@ function identity(value: unknown): RestoreOperationIdentity {
   if (new Set(Object.values(allocations)).size !== Object.keys(allocations).length) return invalid();
   return Object.freeze({ operation_id: value.operation_id, input_hash: value.input_hash, allocations: Object.freeze(allocations) });
 }
+/** Stable identity for a restriction observed in this exact SQL transaction. */
+export async function restoreCapturedRestrictionID(operationID:string,kind:string,scope:Record<string,string>):Promise<string>{
+  if(!UUID.test(operationID))return invalid();
+  return identifier('lovelies-database-captured-restriction-v1',{operation_id:operationID,kind,scope});
+}
 /** One collector belongs to one actual PostgreSQL transaction, including nested
  * callbacks. Invalid registration poisons that transaction even if a caller catches
  * the immediate error. This class performs no I/O or recovery/serving clearance. */
