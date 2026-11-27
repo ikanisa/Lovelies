@@ -282,6 +282,18 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       await db.run("UPDATE managed_auth_bindings SET local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND local_session_id=? AND state='bound'",
         successor,local.refresh_expires_at,now(),row.id,predecessor);
     },
+    async assertManagedEnrollmentStatus(account:string,registered:boolean):Promise<void>{
+      await db.read(async()=>{
+        const active=await db.one<Row>(`SELECT b.* FROM managed_auth_bindings b JOIN sessions s ON s.id=b.local_session_id
+          JOIN accounts a ON a.id=s.account_id WHERE b.account_id=? AND s.account_id=b.account_id AND b.state='bound'
+          AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.auth_method=? AND s.auth_epoch=a.auth_epoch
+          AND a.identity_state=s.auth_method AND a.disabled_at IS NULL`,account,registered?'registered_face':'anonymous');
+        if(!active||!active.local_session_id||active.incarnation_id!==await lineage(db)||!await present(db,active,now()))
+          throw new ApiError(404,'enrollment_recovery_unavailable');
+        await openSeal(key,active);
+        if(!registered)await assertNoManagedRefreshDispatch(config.journal,await databaseLineage(db),account,active.local_session_id);
+      });
+    },
     async assertManagedRegisteredSession(account:string,session:string):Promise<void>{
       await db.read(()=>checkBound(account,session,undefined,'registered_face'));
     },

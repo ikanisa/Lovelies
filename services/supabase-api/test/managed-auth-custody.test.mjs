@@ -9,7 +9,7 @@ import { createApp, createCombinedQualificationHandler, createHandler } from '..
 import { insertPreparedSession, prepareSession } from '../src/auth.ts';
 import { restoreOperationID } from '../src/restore-transaction.ts';
 import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
-import { captureProofs, enroll, faceVerifierFixture } from './runtime-harness.mjs';
+import { captureProofs, enroll, faceVerifierFixture, sign, encode } from './runtime-harness.mjs';
 
 async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,beforeBridge}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
@@ -462,7 +462,7 @@ test('v21 stages three signed still captures and fails closed without enrollment
   const body={device_public_jwk:await crypto.subtle.exportKey('jwk',key.publicKey),
     consent:{purpose:'face_authentication',granted:true,policy_version:'face-policy-fixture-v1'}};
   await local.json('/auth/face/registration/challenge',{body},401);
-  await local.json('/auth/face/registration/challenge',{body:{...body,enrollment_key:randomUUID()},token},503);
+  await local.json('/auth/face/registration/challenge',{body:{...body,enrollment_key:randomUUID()},token},400);
   const challenge=await local.json('/auth/face/registration/challenge',{body,token},201);
   assert.equal(challenge.required_captures,3);
   assert.equal(challenge.purpose,'registration');
@@ -498,7 +498,7 @@ async function managedEnrollment(f,{verdict,binding}={}){
   const local=faceHTTP(f,async request=>{
     calls++;
     const form=await request.formData(),envelope=JSON.parse(String(form.get('envelope')));
-    const result=await faceVerifierFixture(envelope,form);
+    const result={...await faceVerifierFixture(envelope,form),verified_at:f.clock.at};
     return Response.json(verdict ? verdict(result) : result);
   },binding||f.custody);
   const signup=await (await signupHTTP(f).create({operation_key:randomUUID()})).json();
@@ -582,4 +582,66 @@ test('loss after SQL commit returns no credentials and never repeats the enrollm
   const repeat=await flow.finish([401,409,503]);
   assert.equal(repeat.access_token,undefined);
   assert.equal(flow.calls(),1);
+});
+
+
+test('native signed enrollment can recover start and commit receipts without replay or credential discovery',async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  let calls=0;
+  const custody={...f.custody,bindManagedEnrollment:async(...args)=>{
+    await f.custody.bindManagedEnrollment(...args);
+    f.faults.commitReply=true;
+  }};
+  const local=faceHTTP(f,async request=>{
+    calls++;
+    const form=await request.formData();
+    return Response.json({...await faceVerifierFixture(JSON.parse(String(form.get('envelope'))),form),verified_at:f.clock.at});
+  },custody);
+  const signup=await (await signupHTTP(f).create({operation_key:randomUUID()})).json(),token=signup.access_token;
+  await f.db.run(`INSERT INTO account_audience(account_id,age_band,status,version,declared_at,policy_version)
+    VALUES(?,'18_plus','eligible',1,?,'audience-2026-10-24-v1')`,signup.account_id,f.clock.at);
+  const protocol='lovelies-face-enrollment-device-v1',policy_version='face-policy-fixture-v1';
+  const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const device_public_jwk=await crypto.subtle.exportKey('jwk',keys.publicKey);
+  const saved={account_id:signup.account_id,enrollment_key:randomUUID(),face_handle:'lfh_'+encode(crypto.getRandomValues(new Uint8Array(32)))};
+  const startBody={...saved,device_public_jwk,consent:{purpose:'face_authentication',policy_version,granted:true},
+    device_signature:await sign(keys.privateKey,{protocol,step:'start',...saved,policy_version,device_public_jwk})};
+  const status=async (expected,{step='status',key=keys.privateKey,auth,fields={}}={})=>{
+    const body={...saved,request_nonce:randomUUID(),request_expires_at:f.clock.at+45000,...fields};
+    const result=await local.json('/auth/face/registration/'+(step==='status'?'recovery':'resume'),{token:auth,
+      body:{...body,device_signature:await sign(key,{protocol,step,...body})}},expected);
+    if(expected===200){
+      assert.equal(result.request_nonce,body.request_nonce);assert.equal(result.authenticated,false);
+      const raw=JSON.stringify(result);
+      for(const denied of ['access_token','refresh_token','template','object_key','public_jwk',saved.face_handle])assert(!raw.includes(denied),denied);
+    }
+    return result;
+  };
+  assert.equal((await status(404,{auth:token})).error.code,'enrollment_not_found');
+  assert.equal((await status(404)).error.code,'enrollment_recovery_unavailable');
+  const first=await local.json('/auth/face/registration/challenge',{token,body:startBody},201);
+  assert.equal((await local.json('/auth/face/registration/challenge',{token,body:startBody},201)).challenge_id,first.challenge_id);
+  assert.equal((await status(200)).state,'pending');
+  const unrelated=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  assert.equal((await status(401,{key:unrelated.privateKey})).error.code,'device_proof_invalid');
+  f.clock.at+=120001;
+  assert.equal((await status(200)).state,'restart_required');
+  const fields={resume_key:randomUUID(),expected_generation:first.enrollment_generation,expected_challenge_id:first.challenge_id};
+  const challenge=await status(201,{step:'resume',auth:token,fields});
+  assert.notEqual(challenge.challenge_id,first.challenge_id);
+  assert.equal(challenge.enrollment_generation,2);
+  assert.equal((await status(201,{step:'resume',auth:token,fields})).challenge_id,challenge.challenge_id);
+  const completion=await captureProofs(local,challenge,keys.privateKey,{token});
+  const failed=await local.json('/auth/face/registration/complete',{token,body:completion},503);
+  assert.equal(failed.access_token,undefined);
+  const recorded=await status(200,{auth:token});
+  assert.equal(recorded.state,'registered');assert.equal(recorded.challenge_id,challenge.challenge_id);
+  assert(recorded.profile?.id);
+  const replay=await local.json('/auth/face/registration/complete',{token,body:completion},[401,409,503]);
+  assert.equal(replay.access_token,undefined);
+  assert.equal(calls,1);assert.equal(f.calls(),1);assert.equal(f.refreshCalls(),0);
+  assert.equal((await privateRows(f.h,'SELECT id FROM lovelies_private.face_profiles')).length,1);
+  assert.equal((await privateRows(f.h,"SELECT id FROM lovelies_private.sessions WHERE auth_method='registered_face'")).length,1);
+  await f.db.run('UPDATE consents SET revoked_at=? WHERE id=(SELECT auth_consent_id FROM face_profiles WHERE account_id=?)',f.clock.at,signup.account_id);
+  await status(404);
 });

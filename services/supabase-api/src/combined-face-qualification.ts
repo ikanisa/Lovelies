@@ -1,16 +1,16 @@
 import { authenticate } from './auth.ts';
 import type { CandidateAuth } from './combined-anonymous-qualification.ts';
-import { completeQualifiedManagedEnrollment, getChallenge, handleFaceAuth } from './face-auth.ts';
-import { ApiError, jsonBody, type AppContext } from './types.ts';
+import { completeQualifiedManagedEnrollment, getChallenge, handleFaceAuth, readQualifiedManagedEnrollment } from './face-auth.ts';
+import { ApiError, type AppContext } from './types.ts';
 
 const proof=/^\/auth\/face\/proof\/([0-9a-f-]{36})\/[0-2]$/;
 const unavailable=()=>new ApiError(503,'combined_route_unqualified');
 export function isCombinedFaceCaptureRoute(path:string,method:string):boolean{
   return method==='GET'&&path==='/auth/face/policy'||
-    method==='POST'&&['/auth/face/registration/challenge','/auth/face/registration/complete','/auth/face/challenge'].includes(path)||
+    method==='POST'&&['/auth/face/registration/challenge','/auth/face/registration/complete','/auth/face/registration/recovery','/auth/face/registration/resume','/auth/face/challenge'].includes(path)||
     method==='PUT'&&proof.test(path);
 }
-/** Initial enrollment only. Returning completion and recovery remain closed. */
+/** Initial enrollment and signed intent reconciliation. Returning completion remains closed. */
 export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
   const path=new URL(request.url).pathname;
   if(ctx.env.APP_ENV!=='test'||!isCombinedFaceCaptureRoute(path,request.method))throw unavailable();
@@ -32,10 +32,14 @@ export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:
       bindSuccessor:(account,predecessor,successor)=>bind(account,predecessor,successor.id),
     });
   }
+  if(path==='/auth/face/registration/recovery'){
+    if(!custody.assertManagedEnrollmentStatus)throw unavailable();
+    // A stale token does not override a current signed device proof. The
+    // fallback for an absent intent separately requires a current bound guest.
+    return readQualifiedManagedEnrollment(request,ctx,custody.assertManagedEnrollmentStatus,custody.assertAnonymousSession);
+  }
   let needsCustody=false;
-  if(path==='/auth/face/registration/challenge'){
-    const input=await jsonBody(request.clone(),4096);
-    if(Object.hasOwn(input,'enrollment_key'))throw unavailable();
+  if(path==='/auth/face/registration/challenge'||path==='/auth/face/registration/resume'){
     await anonymous();
     needsCustody=true;
   }else if(request.method==='PUT'){
@@ -43,8 +47,7 @@ export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:
     if(challenge.purpose==='registration'){
       const actor=await anonymous();
       if(actor.accountId!==challenge.account_id||actor.sessionId!==challenge.session_id)throw new ApiError(403,'enrollment_scope_invalid');
-      if(await ctx.db.one('SELECT 1 FROM face_enrollment_intents WHERE challenge_id=? LIMIT 1',challenge.id)||
-        await ctx.db.one('SELECT 1 FROM face_profile_operations WHERE challenge_id=? LIMIT 1',challenge.id))throw unavailable();
+      if(await ctx.db.one('SELECT 1 FROM face_profile_operations WHERE challenge_id=? LIMIT 1',challenge.id))throw unavailable();
       needsCustody=true;
     }else if(challenge.purpose!=='login')throw unavailable();
   }

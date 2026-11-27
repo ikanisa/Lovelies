@@ -488,7 +488,7 @@ function recoveryDeadline(input: Record<string, unknown>, ctx: AppContext): void
         (input.request_expires_at as number) > ctx.now() + 60000)
         throw new ApiError(400, 'enrollment_request_expired');
 }
-async function signedEnrollment(request: Request, step: 'status' | 'resume', ctx: AppContext): Promise<{
+async function signedEnrollment(request: Request, step: 'status' | 'resume', ctx: AppContext, assertMissingActor?: (account: string, session: string) => Promise<void>): Promise<{
     row: Enrollment;
     input: Record<string, unknown>;
 }> {
@@ -510,7 +510,8 @@ async function signedEnrollment(request: Request, step: 'status' | 'resume', ctx
         if (step === 'status' && request.headers.has('authorization')) {
             const actor = await authenticate(request, ctx);
             (await assertEnrollmentActor(actor, ctx));
-    await assertAudienceCapability(ctx, actor.accountId, 'face_authentication');
+            if (assertMissingActor) await assertMissingActor(actor.accountId, actor.sessionId);
+            await assertAudienceCapability(ctx, actor.accountId, 'face_authentication');
             recoveryDeadline(input, ctx);
             if (actor.accountId === accountId && actor.authMethod === 'anonymous' &&
                 !(await getEnrollment(accountId, key, ctx)) && !(await ctx.db.one('SELECT id FROM auth_devices WHERE face_handle=?', handleHash)))
@@ -548,16 +549,30 @@ async function enrollmentState(row: Enrollment, ctx: AppContext): Promise<string
         return 'restart_required';
     }
 }
-async function recoverEnrollment(request: Request, ctx: AppContext): Promise<Response> {
-    const { row, input } = await signedEnrollment(request, 'status', ctx), state = (await enrollmentState(row, ctx));
+async function recoverEnrollment(request: Request, ctx: AppContext, managed?: (account: string, registered: boolean) => Promise<void>, assertMissingActor?: (account: string, session: string) => Promise<void>): Promise<Response> {
+    const { row, input } = await signedEnrollment(request, 'status', ctx, assertMissingActor), state = (await enrollmentState(row, ctx));
     const challenge = (await getChallenge(row.challenge_id, ctx)), usable = ['pending', 'capture_pending', 'verifying'].includes(state) && challenge.expires_at > ctx.now();
-    return ok({ protocol: ENROLLMENT_PROTOCOL, account_id: row.account_id, enrollment_key: row.enrollment_key,
+    if (managed) await managed(row.account_id, state === 'registered');
+    const response = ok({ protocol: ENROLLMENT_PROTOCOL, account_id: row.account_id, enrollment_key: row.enrollment_key,
         device_id: row.device_id, device_revision: row.device_revision, public_key_digest: row.public_key_digest,
         policy_version: row.policy_version, enrollment_generation: row.generation, challenge_id: row.challenge_id, request_nonce: input.request_nonce,
         expires_at: new Date(row.expires_at).toISOString(), authenticated: false, state,
         challenge: usable ? await challengeResponse(challenge, ctx) : null,
         captures: state === 'registered' ? [] : manifest((await captures(challenge, ctx))),
         profile: state === 'registered' ? { id: row.completed_profile_id, revision: row.completed_profile_revision, model_id: row.completed_model_id } : null });
+    if (managed) {
+        const latest = await enrollmentAuthority(row, ctx);
+        if (stable(latest) !== stable(row) || await enrollmentState(latest, ctx) !== state)
+            throw new ApiError(409, 'enrollment_generation_conflict');
+        await managed(row.account_id, state === 'registered');
+    }
+    return response;
+}
+/** Signed device status is not permission to mint or re-deliver credentials. */
+export async function readQualifiedManagedEnrollment(request: Request, ctx: AppContext,
+    current: (account: string, registered: boolean) => Promise<void>, anonymous: (account: string, session: string) => Promise<void>): Promise<Response> {
+    if (ctx.env.APP_ENV !== 'test') throw new ApiError(503, 'combined_route_unqualified');
+    return recoverEnrollment(request, ctx, current, anonymous);
 }
 async function resumeEnrollment(request: Request, ctx: AppContext): Promise<Response> {
     const actor = await authenticate(request, ctx);
@@ -1223,8 +1238,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
             throw new ApiError(403, 'enrollment_scope_invalid');
     }
     if (managed) {
-        if (purpose !== 'registration' || recovery || lifecycle || challenge.profile_id !== null || !challenge.session_id ||
-            await ctx.db.one('SELECT 1 FROM face_enrollment_intents WHERE challenge_id=?', challenge.id))
+        if (purpose !== 'registration' || recovery || lifecycle || challenge.profile_id !== null || !challenge.session_id)
             throw new ApiError(503, 'combined_route_unqualified');
         await managed.assertPredecessor(challenge.account_id, challenge.session_id);
     }

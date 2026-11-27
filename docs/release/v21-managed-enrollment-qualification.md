@@ -21,9 +21,32 @@ evidence. The production entrypoint stays unchanged.
   tokens; retry does not rerun verification or mint another session.
 - The only registered read opened by this slice is the local `/me` check, with
   the exact bound registered session checked before and after the read.
-- The native signed enrollment-intent/recovery routes, recovery after lost
-  delivery, registered refresh/logout, returning sign-in and profile replacement
-  are not qualified. Do not retain or resend a token to make those cases appear
-  successful. The next step is durable original-intent recovery coupled to
-  registered-session issuance under the correct provider lineage and device
-  authority, then the returning one-selfie path.
+- Returning sign-in, loss of authenticated delivery, registered refresh/logout
+  and profile replacement are not qualified. Do not retain or resend a token
+  to make those cases appear successful.
+
+## Signed native intent and receipt reconciliation
+
+The same test-only lane now accepts the signed native enrollment start and
+resume envelopes. The exact start retry returns the same challenge; an expired
+challenge may be superseded using the original device key and the exact
+generation and challenge identifiers. The path requires current managed
+anonymous custody for start, resume and capture. The final transaction writes
+the signed intent's registered result along with the profile and successor.
+A signed status read reports the reached state from current durable scope and
+may confirm a committed enrollment after the old guest token was retired.
+The response is explicitly unauthenticated and contains no tokens, reference
+bytes or private object keys. A missing intent is distinguished only for a
+currently bound guest of the same account; the status device proof cannot mint
+or recover credentials.
+
+This reconciles completion, not lost token delivery. To resume authenticated use
+after such a loss, the next release slice must qualify the one-selfie
+returning-sign-in path, including exact provider lineage and inactive-session
+handling. There is no change to the deployed constructor or live infrastructure.
+
+Client integration still has a separate startup dependency: the existing
+Android, iOS and JavaScript anonymous-signup clients send an empty body, while
+the managed candidate requires a stable operation key. Add durable per-guest
+signup intent handling rather than silently falling back or generating a fresh
+key after an uncertain result.
