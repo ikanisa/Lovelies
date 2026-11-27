@@ -510,7 +510,7 @@ async function managedEnrollment(f,{verdict,binding}={}){
     device_public_jwk:await crypto.subtle.exportKey('jwk',key.publicKey),
     consent:{purpose:'face_authentication',granted:true,policy_version:'face-policy-fixture-v1'}}},201);
   const body=await captureProofs(local,challenge,key.privateKey,{token});
-  return {local,signup,token,challenge,calls:()=>calls,finish:status=>local.json('/auth/face/registration/complete',{token,body},status)};
+  return {local,signup,token,challenge,key,calls:()=>calls,finish:status=>local.json('/auth/face/registration/complete',{token,body},status)};
 }
 
 test('v21 initial enrollment transfers exact managed custody and consumes its challenge without redispatch or credential replay',async t=>{
@@ -640,8 +640,39 @@ test('native signed enrollment can recover start and commit receipts without rep
   const replay=await local.json('/auth/face/registration/complete',{token,body:completion},[401,409,503]);
   assert.equal(replay.access_token,undefined);
   assert.equal(calls,1);assert.equal(f.calls(),1);assert.equal(f.refreshCalls(),0);
+  const lostSession=(await f.bindings())[0].local_session_id;
+  f.clock.at+=900001; // the original app credential is expired, but provider custody is live
+  const login=await local.json('/auth/face/challenge',{body:{face_handle:saved.face_handle,device_id:challenge.device_id}},201);
+  assert.equal(login.required_captures,1);
+  const proof=await captureProofs(local,login,keys.privateKey);
+  await local.json('/auth/face/complete',{body:{...proof,device_signature:'invalid'}},401);
+  assert.equal(calls,1);
+  const recovered=await local.json('/auth/face/complete',{body:proof},200);
+  assert.equal(recovered.account_id,signup.account_id);assert.equal(recovered.auth_method,'registered_face');
+  assert.equal(recovered.profile_id,recorded.profile.id);
+  assert.equal((await local.json('/me',{token:recovered.access_token})).authenticated,true);
   assert.equal((await privateRows(f.h,'SELECT id FROM lovelies_private.face_profiles')).length,1);
-  assert.equal((await privateRows(f.h,"SELECT id FROM lovelies_private.sessions WHERE auth_method='registered_face'")).length,1);
+  assert.equal((await privateRows(f.h,"SELECT id FROM lovelies_private.sessions WHERE auth_method='registered_face' AND revoked_at IS NULL")).length,1);
+  assert.notEqual((await f.bindings())[0].local_session_id,lostSession);
+  const op=await restoreOperationID(signup.account_id,'managed-same-device-returning-v1',login.challenge_id);
+  const durable=await f.journal.lookup(op);
+  assert.equal(durable.status,'committed');
+  assert.deepEqual(durable.plan.events.map(x=>[x.kind,x.scope.session_id]),[['session-retired',lostSession]]);
+  await local.json('/auth/face/complete',{body:proof},409);
+  assert.equal(calls,2);assert.equal(f.calls(),1);assert.equal(f.refreshCalls(),0);
   await f.db.run('UPDATE consents SET revoked_at=? WHERE id=(SELECT auth_consent_id FROM face_profiles WHERE account_id=?)',f.clock.at,signup.account_id);
   await status(404);
+});
+
+test('same-device returning expires closed when provider custody has ended',async t=>{
+  const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
+  const registered=await flow.finish(200),[binding]=await f.bindings();
+  const login=await flow.local.json('/auth/face/challenge',{body:{face_handle:flow.challenge.face_handle,device_id:flow.challenge.device_id}},201);
+  const proof=await captureProofs(flow.local,login,flow.key.privateKey);
+  await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1',[binding.auth_session_id]);
+  const result=await flow.local.json('/auth/face/complete',{body:proof},503);
+  assert.equal(result.access_token,undefined);assert.equal(result.error.code,'managed_returning_predecessor_unavailable');
+  assert.equal(flow.calls(),1,'do not send a capture to inference without current custody');
+  assert.equal((await f.bindings())[0].local_session_id,binding.local_session_id);
+  await flow.local.json('/me',{token:registered.access_token},401);
 });

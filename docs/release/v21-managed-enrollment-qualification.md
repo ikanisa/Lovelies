@@ -21,9 +21,9 @@ evidence. The production entrypoint stays unchanged.
   tokens; retry does not rerun verification or mint another session.
 - The only registered read opened by this slice is the local `/me` check, with
   the exact bound registered session checked before and after the read.
-- Returning sign-in, loss of authenticated delivery, registered refresh/logout
-  and profile replacement are not qualified. Do not retain or resend a token
-  to make those cases appear successful.
+- Registered refresh/logout, expired provider custody, replacement and new-device
+  recovery are not qualified. Do not retain or resend a token to make those
+  cases appear successful.
 
 ## Signed native intent and receipt reconciliation
 
@@ -40,13 +40,31 @@ bytes or private object keys. A missing intent is distinguished only for a
 currently bound guest of the same account; the status device proof cannot mint
 or recover credentials.
 
-This reconciles completion, not lost token delivery. To resume authenticated use
-after such a loss, the next release slice must qualify the one-selfie
-returning-sign-in path, including exact provider lineage and inactive-session
-handling. There is no change to the deployed constructor or live infrastructure.
+This reconciles completion, not lost token delivery. The registered account
+can resume authenticated use through the bounded returning path below. There
+is no change to the deployed constructor or live infrastructure.
 
 Client integration still has a separate startup dependency: the existing
 Android, iOS and JavaScript anonymous-signup clients send an empty body, while
 the managed candidate requires a stable operation key. Add durable per-guest
 signup intent handling rather than silently falling back or generating a fresh
 key after an uncertain result.
+
+## Same-device returning sign-in
+
+The test-only combined handler accepts one newly signed capture for the exact
+registered device and enrolled reference. This is not a token-redelivery
+protocol. After signature and live provider binding checks, recognition uses
+the existing verifier contract. A successful result retires the exact previous
+app session and transfers the same encrypted provider binding to one new app
+session atomically, with the predecessor retirement independently journaled.
+A challenge cannot be reused to issue additional credentials.
+
+The original app access token need not remain valid, but the provider session
+and sealed binding must be current and cover the new app access lease. Decline
+before inference if the provider session is gone, cannot cover the lease or
+has uncertain prior rotation; there is no fallback to a different identity.
+An already-enrolled earlier-schema account without managed custody, a different
+device, and expired/revoked provider credentials remain closed paths. Recovery,
+provider refresh/rotation, custody rebinding after restore and real recognition
+and native-device acceptance remain separate release tasks.

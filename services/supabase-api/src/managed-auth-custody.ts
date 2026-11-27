@@ -270,17 +270,27 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       await restore.restrict('session-retired',{account_id:account,session_id:session});
     },
     async bindManagedEnrollment(account:string,predecessor:string,successor:string):Promise<void> {
-      db.beforeCommit(()=>checkBound(account,successor,undefined,'registered_face'));
-      const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",predecessor,account);
-      const local=await activeLocal(account,successor,false,'registered_face');
-      if(!row||!local||successor===predecessor||row.incarnation_id!==await lineage(db)||!await present(db,row,now())||
-        local.expires_at>(row.tokens_expires_at??0)||!await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND revoked_at IS NOT NULL AND auth_method=?',predecessor,account,'anonymous'))
-        return fail('managed_auth_local_binding_invalid');
-      await openSeal(key,row);
-      // The provider session did not change. Its authenticated ciphertext
-      // stays bound to the same ID, account, lineage, provider user and session.
-      await db.run("UPDATE managed_auth_bindings SET local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND local_session_id=? AND state='bound'",
-        successor,local.refresh_expires_at,now(),row.id,predecessor);
+      await transferRegisteredBinding(account,predecessor,successor,'anonymous');
+    },
+    async managedReturningPredecessor(account:string,device:string):Promise<string>{
+      return db.read(async()=>{
+        const row=await returningBinding(account,device);
+        return row.local_session_id!;
+      });
+    },
+    async stageManagedReturning(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string;device:string}>,restore:RestoreTransactionScope):Promise<void>{
+      const {account,session,challenge,successor,manifestHash,device}=input;
+      const row=await returningBinding(account,device);
+      if(row.local_session_id!==session||session===successor||!/^[0-9a-f]{64}$/.test(manifestHash))return fail('managed_returning_authority_changed');
+      restore.operation({operation_id:await restoreOperationID(account,'managed-same-device-returning-v1',challenge),
+        input_hash:await digest(stable({protocol:'managed-same-device-returning-v1',account,session,device,challenge,manifestHash})),allocations:{id_0:successor}});
+      await restore.restrict('session-retired',{account_id:account,session_id:session});
+      const at=now();
+      await db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE id=? AND account_id=? AND device_id=? AND revoked_at IS NULL',
+        at,at,session,account,device);
+    },
+    async bindManagedReturning(account:string,predecessor:string,successor:string,device:string):Promise<void>{
+      await transferRegisteredBinding(account,predecessor,successor,'registered_face',device);
     },
     async assertManagedEnrollmentStatus(account:string,registered:boolean):Promise<void>{
       await db.read(async()=>{
@@ -305,6 +315,39 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
     }
   });
 
+  async function returningBinding(account:string,device:string):Promise<Row>{
+    uuid(account);uuid(device);
+    const rows=await db.all<Row>(`SELECT b.* FROM managed_auth_bindings b JOIN sessions s ON s.id=b.local_session_id
+      JOIN accounts a ON a.id=s.account_id JOIN auth_devices d ON d.id=s.device_id AND d.account_id=a.id
+      WHERE b.account_id=? AND s.account_id=b.account_id AND b.state='bound' AND a.identity_state='registered_face'
+      AND a.disabled_at IS NULL AND s.auth_method='registered_face' AND s.auth_epoch=a.auth_epoch
+      AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.device_id=? AND d.status='active'
+      AND s.device_revision=d.revision ORDER BY b.id LIMIT 2`,account,device);
+    if(rows.length!==1)return fail('managed_returning_predecessor_unavailable');
+    const [row]=rows;
+    // Do not spend a face comparison when the still-current provider session
+    // cannot cover the next app access lease. The final bind checks exact expiry.
+    if(!row.local_session_id||(row.tokens_expires_at??0)<(Math.floor(now()/1000)+900)*1000||row.incarnation_id!==await lineage(db)||!await present(db,row,now())||
+      await db.one("SELECT id FROM managed_auth_bindings WHERE predecessor_session_id=? AND state IN ('creating','prepared','ambiguous','retiring')",row.local_session_id))
+      return fail('managed_returning_predecessor_unavailable');
+    await assertNoManagedRefreshDispatch(config.journal,await databaseLineage(db),account,row.local_session_id);
+    await openSeal(key,row);
+    return row;
+  }
+  async function transferRegisteredBinding(account:string,predecessor:string,successor:string,method:'anonymous'|'registered_face',device?:string):Promise<void>{
+    db.beforeCommit(()=>checkBound(account,successor,undefined,'registered_face'));
+    const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",predecessor,account);
+    const local=await activeLocal(account,successor,false,'registered_face');
+    if(!row||!local||successor===predecessor||row.incarnation_id!==await lineage(db)||!await present(db,row,now())||
+      local.expires_at>(row.tokens_expires_at??0)||!await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND revoked_at IS NOT NULL AND auth_method=?',predecessor,account,method)||
+      device&&!(await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND device_id=? INTERSECT SELECT 1 FROM sessions WHERE id=? AND account_id=? AND device_id=?',predecessor,account,device,successor,account,device)))
+      return fail('managed_auth_local_binding_invalid');
+    await openSeal(key,row);
+    // The provider identity is unchanged. AES-GCM stays bound to the same
+    // binding, account, database incarnation, provider user and session.
+    await db.run("UPDATE managed_auth_bindings SET local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND local_session_id=? AND state='bound'",
+      successor,local.refresh_expires_at,now(),row.id,predecessor);
+  }
   function activeLocal(account:string,session:string,forRefresh=false,method:'anonymous'|'registered_face'='anonymous') {
     return db.one<{expires_at:number;refresh_expires_at:number}>(`SELECT s.expires_at,s.refresh_expires_at FROM sessions s JOIN accounts a ON a.id=s.account_id
       WHERE s.id=? AND s.account_id=? AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.${forRefresh?'refresh_expires_at':'expires_at'}>?

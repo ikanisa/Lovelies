@@ -4,6 +4,9 @@ import { ApiError, digest, jsonBody, ok, stable, type AppContext } from './types
 import type { RestoreTransactionScope } from './restore-transaction.ts';
 
 export type CandidateAuth={
+  managedReturningPredecessor?(account:string,device:string):Promise<string>;
+  stageManagedReturning?(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string;device:string}>,restore:RestoreTransactionScope):Promise<void>;
+  bindManagedReturning?(account:string,predecessor:string,successor:string,device:string):Promise<void>;
   assertManagedEnrollmentStatus?(account:string,registered:boolean):Promise<void>;
   stageManagedEnrollment?(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string}>,restore:RestoreTransactionScope):Promise<void>;
   bindManagedEnrollment?(account:string,predecessor:string,successor:string):Promise<void>;

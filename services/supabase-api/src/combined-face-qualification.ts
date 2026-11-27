@@ -1,16 +1,16 @@
 import { authenticate } from './auth.ts';
 import type { CandidateAuth } from './combined-anonymous-qualification.ts';
-import { completeQualifiedManagedEnrollment, getChallenge, handleFaceAuth, readQualifiedManagedEnrollment } from './face-auth.ts';
+import { completeQualifiedManagedEnrollment, completeQualifiedManagedReturning, getChallenge, handleFaceAuth, readQualifiedManagedEnrollment } from './face-auth.ts';
 import { ApiError, type AppContext } from './types.ts';
 
 const proof=/^\/auth\/face\/proof\/([0-9a-f-]{36})\/[0-2]$/;
 const unavailable=()=>new ApiError(503,'combined_route_unqualified');
 export function isCombinedFaceCaptureRoute(path:string,method:string):boolean{
   return method==='GET'&&path==='/auth/face/policy'||
-    method==='POST'&&['/auth/face/registration/challenge','/auth/face/registration/complete','/auth/face/registration/recovery','/auth/face/registration/resume','/auth/face/challenge'].includes(path)||
+    method==='POST'&&['/auth/face/registration/challenge','/auth/face/registration/complete','/auth/face/registration/recovery','/auth/face/registration/resume','/auth/face/challenge','/auth/face/complete'].includes(path)||
     method==='PUT'&&proof.test(path);
 }
-/** Initial enrollment and signed intent reconciliation. Returning completion remains closed. */
+/** Initial enrollment, signed intent reconciliation and bounded same-device returning sign-in. */
 export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
   const path=new URL(request.url).pathname;
   if(ctx.env.APP_ENV!=='test'||!isCombinedFaceCaptureRoute(path,request.method))throw unavailable();
@@ -24,12 +24,25 @@ export async function qualifyFaceCapture(request:Request,ctx:AppContext,custody:
     const stage=custody.stageManagedEnrollment,bind=custody.bindManagedEnrollment;
     if(!stage||!bind)throw unavailable();
     return completeQualifiedManagedEnrollment(request,ctx,{
-      assertPredecessor:async(account,session)=>{
+      predecessor:async(account,session)=>{
         const actor=await anonymous();
-        if(actor.accountId!==account||actor.sessionId!==session)throw new ApiError(403,'enrollment_scope_invalid');
+        if(!session||actor.accountId!==account||actor.sessionId!==session)throw new ApiError(403,'enrollment_scope_invalid');
+        return session;
       },
       beforeUpgrade:(input,restore)=>stage(input,restore),
       bindSuccessor:(account,predecessor,successor)=>bind(account,predecessor,successor.id),
+    });
+  }
+  if(path==='/auth/face/complete'){
+    const find=custody.managedReturningPredecessor,stage=custody.stageManagedReturning,bind=custody.bindManagedReturning;
+    if(!find||!stage||!bind)throw unavailable();
+    return completeQualifiedManagedReturning(request,ctx,{
+      predecessor:(account,_session,device)=>find(account,device),
+      beforeUpgrade:(input,restore)=>stage(input,restore),
+      bindSuccessor:(account,predecessor,successor)=>{
+        if(!successor.spec.deviceId)throw unavailable();
+        return bind(account,predecessor,successor.id,successor.spec.deviceId);
+      },
     });
   }
   if(path==='/auth/face/registration/recovery'){

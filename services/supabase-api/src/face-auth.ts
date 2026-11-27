@@ -1217,12 +1217,12 @@ function validateVerdict(verdict: Record<string, any>, challenge: Challenge, row
     if (challenge.purpose === 'replacement' && verdict.enrollment_verified !== true)
         throw new ApiError(503, 'face_verdict_invalid');
 }
-type ManagedEnrollment = {
-    assertPredecessor(account: string, session: string): Promise<void>;
-    beforeUpgrade(input: Readonly<{account: string; session: string; challenge: string; successor: string; manifestHash: string}>, restore: RestoreTransactionScope): Promise<void>;
+type ManagedFaceCompletion = {
+    predecessor(account: string, session: string | null, device: string): Promise<string>;
+    beforeUpgrade(input: Readonly<{account: string; session: string; challenge: string; successor: string; manifestHash: string; device: string}>, restore: RestoreTransactionScope): Promise<void>;
     bindSuccessor(account: string, predecessor: string, successor: PreparedSession): Promise<void>;
 };
-async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext, managed?: ManagedEnrollment): Promise<Response> {
+async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext, managed?: ManagedFaceCompletion): Promise<Response> {
     verifierAvailable(ctx);
     const input = await jsonBody(request, 2048), challenge = (await getChallenge(uuid(input.challenge_id), ctx));
     if (Object.keys(input).some(key => !['challenge_id', 'device_signature'].includes(key)) || (purpose === 'lifecycle' ? !(await lifecycleOperation(challenge.id, ctx)) : challenge.purpose !== purpose))
@@ -1237,17 +1237,17 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
         if (actor.accountId !== challenge.account_id || actor.sessionId !== challenge.session_id)
             throw new ApiError(403, 'enrollment_scope_invalid');
     }
-    if (managed) {
-        if (purpose !== 'registration' || recovery || lifecycle || challenge.profile_id !== null || !challenge.session_id)
-            throw new ApiError(503, 'combined_route_unqualified');
-        await managed.assertPredecessor(challenge.account_id, challenge.session_id);
-    }
+    if (managed && (recovery || lifecycle || purpose === 'lifecycle' ||
+        (purpose === 'registration' ? challenge.profile_id !== null || !challenge.session_id :
+            challenge.profile_id === null || challenge.required_captures !== 1)))
+        throw new ApiError(503, 'combined_route_unqualified');
     const rows = (await captures(challenge, ctx));
     if (rows.length !== challenge.required_captures || rows.some((row, index) => row.capture_index !== index) ||
         new Set(rows.map(row => row.sha256)).size !== rows.length ||
         rows.reduce((total, row) => total + row.byte_size, 0) > MAX_CAPTURE_BYTES)
         throw new ApiError(409, 'captures_incomplete');
     await verifyDevice(challenge, { ...deviceEnvelope(challenge), step: 'complete', capture_manifest: manifest(rows) }, input.device_signature, ctx);
+    const predecessor = managed ? await managed.predecessor(challenge.account_id, challenge.session_id, challenge.device_id) : null;
     (await ctx.db.transaction(async () => {
         (await assertChallenge(challenge, ctx));
         (await ctx.db.run(`UPDATE auth_challenges SET status='verifying',attempts=attempts+1 WHERE id=?`, challenge.id));
@@ -1318,8 +1318,8 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
             consentId: challenge.consent_id, deviceId: challenge.device_id, deviceRevision: challenge.device_revision }, ctx);
         (await ctx.db.transaction(async restore => {
             (await assertChallenge(challenge, ctx, 'verifying'));
-            if (managed) await managed.beforeUpgrade({account: account.id, session: challenge.session_id!, challenge: challenge.id,
-                successor: prepared.id, manifestHash: await digest(stable(manifest(rows)))}, restore);
+            if (managed) await managed.beforeUpgrade({account: account.id, session: predecessor!, challenge: challenge.id,
+                successor: prepared.id, device: challenge.device_id, manifestHash: await digest(stable(manifest(rows)))}, restore);
             if (purpose === 'registration') {
                 if (challenge.profile_id === null) {
                     (await ctx.db.run(`INSERT INTO face_profiles(account_id,id,revision,model_id,template_key,template_digest,status,
@@ -1360,7 +1360,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
             (await ctx.db.run(`UPDATE auth_challenges SET status='used',used_at=? WHERE id=?`, ctx.now(), challenge.id));
             assertGeneration(challenge.engine_identity, ctx.env);
             (await insertPreparedSession(prepared, ctx));
-            if (managed) await managed.bindSuccessor(account.id, challenge.session_id!, prepared);
+            if (managed) await managed.bindSuccessor(account.id, predecessor!, prepared);
             assertGeneration(challenge.engine_identity, ctx.env);
         }));
         committed = true;
@@ -1464,9 +1464,14 @@ export async function cleanupFaceProofs(ctx: AppContext): Promise<void> {
     }));
 }
 /** Exact initial enrollment only. Not reachable from the deployed constructor. */
-export async function completeQualifiedManagedEnrollment(request: Request, ctx: AppContext, managed: ManagedEnrollment): Promise<Response> {
+export async function completeQualifiedManagedEnrollment(request: Request, ctx: AppContext, managed: ManagedFaceCompletion): Promise<Response> {
     if (ctx.env.APP_ENV !== 'test') throw new ApiError(503, 'combined_route_unqualified');
     return complete(request, 'registration', ctx, managed);
+}
+/** Test-only same-device authentication, never account recovery. */
+export async function completeQualifiedManagedReturning(request: Request, ctx: AppContext, managed: ManagedFaceCompletion): Promise<Response> {
+    if (ctx.env.APP_ENV !== 'test') throw new ApiError(503, 'combined_route_unqualified');
+    return complete(request, 'login', ctx, managed);
 }
 export async function handleFaceAuth(request: Request, ctx: AppContext): Promise<Response | null> {
     const path = new URL(request.url).pathname;
