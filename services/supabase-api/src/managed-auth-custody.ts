@@ -1,8 +1,9 @@
+import { retireCurrentAppSession } from './auth.ts';
 import type { ManagedAuthProvider, ManagedTokens } from './managed-auth-provider.ts';
 import type { RestoreJournalClient } from './restore-journal.ts';
 import { assertNoManagedRefreshDispatch, claimManagedLocalLogout, claimManagedRefresh, claimManagedSignup } from './managed-auth-signup-fence.ts';
 import { restoreOperationID, type RestoreTransactionScope } from './restore-transaction.ts';
-import { ApiError, digest, stable, uuid, type Database } from './types.ts';
+import { ApiError, digest, stable, uuid, type Database, type Actor, type AppContext } from './types.ts';
 
 type Scope = { id: string; account_id: string; incarnation_id: string; auth_user_id: string; auth_session_id: string };
 type Row = {
@@ -160,44 +161,11 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
         WHERE id=? AND state='prepared'`,session,local.refresh_expires_at,now(),binding);
     },
     async retireAnonymousSession(account:string,session:string,operationID:string):Promise<void> {
-      db.requireTransactionBoundary();uuid(account);uuid(session);uuid(operationID);
-      const commitment=await digest(stable({protocol:'managed-local-logout-v1',account,session,operationID}));
-      const observed=await db.read(async()=>{await checkBound(account,session);return databaseLineage(db);});
-      await assertNoManagedRefreshDispatch(config.journal,observed,account,session);
-      const selected=await db.transaction(async()=>{
-        // Do not start external retirement with an unresolved rotation.
-        await checkBound(account,session);
-        const live=await databaseLineage(db);
-        const row=await currentPredecessor(account,session);
-        const at=now();
-        await db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE id=? AND account_id=?',at,at,session,account);
-        await db.run("UPDATE managed_auth_bindings SET state='retiring',updated_at=? WHERE id=? AND account_id=? AND local_session_id=? AND state='bound'",
-          at,row.id,account,session);
-        return {row,live};
-      },{operation_id:operationID,input_hash:commitment,allocations:{id_0:session},events:[]});
-      try{
-        // The app session is already retired. An uncertain provider reply
-        // cannot reinstate it; the encrypted binding stays for reconciliation.
-        await claimManagedLocalLogout(config.journal,selected.live,account,session,commitment);
-        const pending=await db.read(async()=>{
-          const row=await read(selected.row.id),live=await databaseLineage(db);
-          if(!row||row.state!=='retiring'||row.account_id!==account||row.local_session_id!==session||
-            row.auth_user_id!==selected.row.auth_user_id||row.auth_session_id!==selected.row.auth_session_id||
-            live.database_id!==selected.live.database_id||live.incarnation_id!==selected.live.incarnation_id||
-            (row.tokens_expires_at??0)<=now()||!await present(db,row,now()))return fail('managed_auth_logout_unresolved');
-          return row;
-        });
-        db.requireTransactionBoundary();
-        await provider.signOut((await openSeal(key,pending)).access_token);
-        await db.transaction(async()=>{
-          const row=await read(pending.id);
-          if(!row||row.state!=='retiring'||row.account_id!==account||row.local_session_id!==session||
-            row.auth_user_id!==pending.auth_user_id||row.auth_session_id!==pending.auth_session_id||
-            row.incarnation_id!==await lineage(db)||await present(db,row,now()))return fail('managed_auth_logout_unresolved');
-          await db.run(`UPDATE managed_auth_bindings SET state='retired',ciphertext=NULL,iv=NULL,logout_verified_at=?,updated_at=?
-            WHERE id=? AND state='retiring'`,now(),now(),row.id);
-        });
-      }catch{return fail('managed_auth_logout_unresolved');}
+      return retireManagedSession(account,session,operationID,'anonymous');
+    },
+    async retireRegisteredSession(actor:Actor,ctx:AppContext,operationID:string):Promise<void> {
+      if(actor.authMethod!=='registered_face'||ctx.db!==db||ctx.env.APP_ENV!=='test')return fail('combined_route_unqualified');
+      return retireManagedSession(actor.accountId,actor.sessionId,operationID,'registered_face',{actor,ctx});
     },
     async stageManagedEnrollment(input:Readonly<{account:string;session:string;challenge:string;successor:string;manifestHash:string}>,restore:RestoreTransactionScope):Promise<void> {
       const {account,session,challenge,successor,manifestHash}=input;
@@ -361,6 +329,48 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
     return db.one<{expires_at:number;refresh_expires_at:number}>(`SELECT s.expires_at,s.refresh_expires_at FROM sessions s JOIN accounts a ON a.id=s.account_id
       WHERE s.id=? AND s.account_id=? AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.${forRefresh?'refresh_expires_at':'expires_at'}>?
       AND s.auth_method=? AND a.identity_state=s.auth_method AND a.auth_epoch=s.auth_epoch AND a.disabled_at IS NULL`,session,account,now(),method);
+  }
+  async function retireManagedSession(account:string,session:string,operationID:string,method:SessionMethod,
+    registered?:Readonly<{actor:Actor;ctx:AppContext}>):Promise<void> {
+    db.requireTransactionBoundary();uuid(account);uuid(session);uuid(operationID);
+    const commitment=await digest(stable({protocol:'managed-local-logout-v1',account,session,operationID}));
+    const observed=await db.read(async()=>{await checkBound(account,session,undefined,method);return databaseLineage(db);});
+    await assertNoManagedRefreshDispatch(config.journal,observed,account,session);
+    const selected=await db.transaction(async restore=>{
+      // Do not start external retirement with an unresolved rotation.
+      await checkBound(account,session,undefined,method);
+      const live=await databaseLineage(db);
+      const row=await currentPredecessor(account,session,method);
+      const at=now();
+      if(registered)await retireCurrentAppSession(registered.actor,registered.ctx,restore);
+      else await db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE id=? AND account_id=?',at,at,session,account);
+      await db.run("UPDATE managed_auth_bindings SET state='retiring',updated_at=? WHERE id=? AND account_id=? AND local_session_id=? AND state='bound'",
+        at,row.id,account,session);
+      return {row,live};
+    },registered?undefined:{operation_id:operationID,input_hash:commitment,allocations:{id_0:session},events:[]});
+    try{
+      // The app session is already retired. An uncertain provider reply
+      // cannot reinstate it; the encrypted binding stays for reconciliation.
+      await claimManagedLocalLogout(config.journal,selected.live,account,session,commitment);
+      const pending=await db.read(async()=>{
+        const row=await read(selected.row.id),live=await databaseLineage(db);
+        if(!row||row.state!=='retiring'||row.account_id!==account||row.local_session_id!==session||
+          row.auth_user_id!==selected.row.auth_user_id||row.auth_session_id!==selected.row.auth_session_id||
+          live.database_id!==selected.live.database_id||live.incarnation_id!==selected.live.incarnation_id||
+          (row.tokens_expires_at??0)<=now()||!await present(db,row,now()))return fail('managed_auth_logout_unresolved');
+        return row;
+      });
+      db.requireTransactionBoundary();
+      await provider.signOut((await openSeal(key,pending)).access_token);
+      await db.transaction(async()=>{
+        const row=await read(pending.id);
+        if(!row||row.state!=='retiring'||row.account_id!==account||row.local_session_id!==session||
+          row.auth_user_id!==pending.auth_user_id||row.auth_session_id!==pending.auth_session_id||
+          row.incarnation_id!==await lineage(db)||await present(db,row,now()))return fail('managed_auth_logout_unresolved');
+        await db.run(`UPDATE managed_auth_bindings SET state='retired',ciphertext=NULL,iv=NULL,logout_verified_at=?,updated_at=?
+          WHERE id=? AND state='retiring'`,now(),now(),row.id);
+      });
+    }catch{return fail('managed_auth_logout_unresolved');}
   }
   async function currentPredecessor(account:string,session:string,method:SessionMethod='anonymous'):Promise<Row> {
     const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",session,account);

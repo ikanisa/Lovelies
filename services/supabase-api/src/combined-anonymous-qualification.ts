@@ -1,5 +1,5 @@
 import { accountRoles, authenticate, assertEnrollmentActor, assertRefreshActor, insertPreparedSession, prepareSession, type AccountRow, type SessionRow, type SessionSpec } from './auth.ts';
-import { ApiError, digest, jsonBody, ok, stable, type AppContext } from './types.ts';
+import { ApiError, digest, jsonBody, ok, stable, type AppContext, type Actor } from './types.ts';
 
 import type { RestoreTransactionScope } from './restore-transaction.ts';
 
@@ -18,6 +18,7 @@ export type CandidateAuth={
   bindAnonymousSession?(binding:string,account:string,session:string):Promise<void>;
   prepareAnonymousRefresh?(account:string,predecessor:string,attempt:string):Promise<string>;
   bindAnonymousRefresh?(binding:string,account:string,predecessor:string,successor:string):Promise<void>;
+  retireRegisteredSession?(actor:Actor,ctx:AppContext,operationID:string):Promise<void>;
   retireAnonymousSession?(account:string,session:string,operationID:string):Promise<void>;
 };
 const encoder=new TextEncoder();
@@ -127,14 +128,18 @@ export async function qualifyManagedRefresh(request:Request,ctx:AppContext,custo
 
 
 
-/** Test-only terminal boundary: the token identifies the session; request
- * bodies cannot substitute another identity. It never returns credentials. */
-export async function qualifyAnonymousLogout(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
-  if(ctx.env.APP_ENV!=='test'||!custody.retireAnonymousSession)throw new ApiError(503,'combined_route_unqualified');
-  if(request.body!==null)throw new ApiError(400,'managed_auth_logout_input_invalid');
+/** Test-only terminal boundary. The authenticated bearer identifies the
+ * session; accept the native clients' empty JSON but never a submitted ID. */
+export async function qualifyManagedLogout(request:Request,ctx:AppContext,custody:CandidateAuth):Promise<Response>{
+  if(ctx.env.APP_ENV!=='test')throw new ApiError(503,'combined_route_unqualified');
+  if(request.body!==null&&Object.keys(await jsonBody(request,128)).length)
+    throw new ApiError(400,'managed_auth_logout_input_invalid');
   const actor=await authenticate(request,ctx);
-  if(actor.authMethod!=='anonymous')throw new ApiError(503,'combined_route_unqualified');
   const operation=await stableID(ctx,'logout-operation',stable({account:actor.accountId,session:actor.sessionId}));
-  await custody.retireAnonymousSession(actor.accountId,actor.sessionId,operation);
+  if(actor.authMethod==='registered_face'&&custody.retireRegisteredSession)
+    await custody.retireRegisteredSession(actor,ctx,operation);
+  else if(actor.authMethod==='anonymous'&&custody.retireAnonymousSession)
+    await custody.retireAnonymousSession(actor.accountId,actor.sessionId,operation);
+  else throw new ApiError(503,'combined_route_unqualified');
   return ok({status:'logged_out'});
 }

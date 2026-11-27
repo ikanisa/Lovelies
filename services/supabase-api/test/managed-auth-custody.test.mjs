@@ -424,7 +424,7 @@ test('test-only logout endpoint binds the signed app session and ignores no subs
   const token=(await signup.json()).access_token,sibling=randomUUID();
   await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[sibling,f.tokens.user_id]);
   const logout=(credential,body)=>edge(new Request('https://fixture.invalid/auth/logout',
-    {method:'POST',headers:credential?{authorization:'Bearer '+credential}:{},body}));
+    {method:'POST',headers:{...(credential?{authorization:'Bearer '+credential}:{}),...(body?{'content-type':'application/json'}:{})},body}));
   assert.equal((await logout(undefined)).status,401);
   assert.equal((await logout(token,JSON.stringify({session_id:sibling}))).status,400);
   assert.equal(calls,0);
@@ -723,3 +723,42 @@ test('registered refresh uncertainty fences the predecessor even if its local di
   assert.equal((await http.read(original.access_token)).status,503);
   assert.equal(f.refreshCalls(),1);
 });
+
+for(const mode of ['confirmed','reply-lost','not-retired']){
+  test('v21 registered logout with native empty JSON: '+mode,async t=>{
+    const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
+    const original=await flow.finish(200),[before]=await f.bindings(),sibling=randomUUID();
+    await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[sibling,before.auth_user_id]);
+    let calls=0;
+    const provider=new SupabaseManagedAuth('https://fixture.invalid','anonymous-fixture-key','server-fixture-key',async(url,init)=>{
+      calls++;
+      assert.equal(url,'https://fixture.invalid/auth/v1/logout?scope=local');
+      assert.equal(init.headers.get('authorization'),'Bearer '+f.tokens.access_token);
+      assert.equal((await privateRows(f.h,'SELECT revoked_at FROM lovelies_private.sessions WHERE id=$1',[before.local_session_id]))[0].revoked_at!==null,true);
+      if(mode!=='not-retired')await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1 AND user_id=$2',[before.auth_session_id,before.auth_user_id]);
+      if(mode==='reply-lost')throw Error('synthetic lost logout reply');
+      return new Response(null,{status:204});
+    });
+    const custody=await createSyntheticManagedAuthCustody({...f.config,provider:{...f.config.provider,signOut:access=>provider.signOut(access)}});
+    const local=faceHTTP(f,undefined,custody);
+    const logout=(token,body,status)=>local.json('/auth/logout',{method:'POST',token,body},status);
+    await logout(original.access_token,{session_id:sibling},400);
+    await logout(flow.token,{},401);
+    assert.equal(calls,0);
+    const confirmed=mode==='confirmed';
+    assert.deepEqual(await logout(original.access_token,{},confirmed?200:503),confirmed
+      ?{status:'logged_out'}:{error:{code:'managed_auth_logout_outcome_unresolved'}});
+    await logout(original.access_token,{},401);
+    await local.json('/me',{token:original.access_token},401);
+    const http=signupHTTP(f,custody);
+    assert.equal((await http.rotate({refresh_token:original.refresh_token,operation_key:randomUUID()})).status,401);
+    assert.equal(f.refreshCalls(),0);
+    assert.equal(calls,1);
+    assert.equal(Number((await f.h.engine.query('SELECT count(*) AS n FROM auth.sessions WHERE id=$1',[sibling])).rows[0].n),1);
+    const [after]=await f.bindings();
+    assert.equal(after.state,confirmed?'retired':'retiring');
+    assert.equal(Boolean(after.ciphertext),!confirmed);
+    assert.equal(Boolean(after.logout_verified_at),confirmed);
+    assert.equal((await privateRows(f.h,"SELECT status FROM lovelies_private.face_profiles WHERE account_id=$1",[before.account_id]))[0].status,'active');
+  });
+}

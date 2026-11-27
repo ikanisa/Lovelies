@@ -2,7 +2,7 @@ import { assertAudienceCapability, audienceContext } from './audience.ts';
 import { cancelDeviceLifecycle, unusedPendingConsents } from './face-profile.ts';
 import { cancelRefreshDelivery, refreshWithDelivery } from './refresh-delivery.ts';
 import { ApiError, digest, jsonBody, ok, stable, uuid, type Actor, type AppContext } from './types.ts';
-import { restoreOperationID } from './restore-transaction.ts';
+import { restoreOperationID, type RestoreTransactionScope } from './restore-transaction.ts';
 import { sessionRetirementScope, type RetirementSession } from './session-retirement.ts';
 const ACCESS_MS = 900000;
 const REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
@@ -301,6 +301,21 @@ async function logoutRetirement(actor: Actor, ctx: AppContext) {
         facts: [...new Map(facts.map(fact => [stable(fact), fact])).entries()]
             .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, fact]) => fact) };
 }
+/** Apply the established app logout in the caller’s retirement transaction. */
+export async function retireCurrentAppSession(actor: Actor, ctx: AppContext, restore: RestoreTransactionScope): Promise<void> {
+    const selected = await logoutRetirement(actor, ctx);
+    // One logout is atomic, including the session itself. Reject an
+    // oversized manifest before the first lifecycle/push/session effect.
+    if (selected.facts.length > 32) throw new ApiError(503, 'logout_restriction_capacity');
+    restore.operation({ operation_id: await restoreOperationID(actor.accountId, 'auth.logout-v1', 'session.logout:' + actor.sessionId),
+        input_hash: await digest(stable({ protocol: 'lovelies-auth-logout-v1', account_id: actor.accountId,
+            session_id: selected.session.id, device_id: selected.session.device_id, device_revision: selected.session.device_revision })), allocations: {} });
+    for (const fact of selected.facts) await restore.restrict(fact.kind, fact.scope);
+    if (stable(await logoutRetirement(actor, ctx)) !== stable(selected)) throw new ApiError(409, 'logout_authority_changed');
+    await revokeSessionAuthority(actor.sessionId,actor.accountId,ctx, selected.scope);
+    // This terminal self-revocation cannot use a current-session postguard.
+    // No private response or new credential is released by logout.
+}
 export async function handleAuth(request: Request, ctx: AppContext): Promise<Response | null> {
     const path = new URL(request.url).pathname;
     if (request.method === 'POST' && path === '/auth/anonymous') {
@@ -361,18 +376,7 @@ export async function handleAuth(request: Request, ctx: AppContext): Promise<Res
     if (request.method === 'POST' && path === '/auth/logout') {
         const actor = await authenticate(request, ctx);
         (await ctx.db.transaction(async restore => {
-            const selected = await logoutRetirement(actor, ctx);
-            // One logout is atomic, including the session itself. Reject an
-            // oversized manifest before the first lifecycle/push/session effect.
-            if (selected.facts.length > 32) throw new ApiError(503, 'logout_restriction_capacity');
-            restore.operation({ operation_id: await restoreOperationID(actor.accountId, 'auth.logout-v1', 'session.logout:' + actor.sessionId),
-                input_hash: await digest(stable({ protocol: 'lovelies-auth-logout-v1', account_id: actor.accountId,
-                    session_id: selected.session.id, device_id: selected.session.device_id, device_revision: selected.session.device_revision })), allocations: {} });
-            for (const fact of selected.facts) await restore.restrict(fact.kind, fact.scope);
-            if (stable(await logoutRetirement(actor, ctx)) !== stable(selected)) throw new ApiError(409, 'logout_authority_changed');
-            await revokeSessionAuthority(actor.sessionId,actor.accountId,ctx, selected.scope);
-            // This terminal self-revocation cannot use a current-session postguard.
-            // No private response or new credential is released by logout.
+            await retireCurrentAppSession(actor, ctx, restore);
         }));
         return ok({ status: 'logged_out' });
     }

@@ -21,9 +21,9 @@ evidence. The production entrypoint stays unchanged.
   tokens; retry does not rerun verification or mint another session.
 - The only registered read opened by this slice is the local `/me` check, with
   the exact bound registered session checked before and after the read.
-- Registered logout, expired provider sessions, replacement and new-device
-  recovery are not qualified. Do not retain or resend a token to make those
-  cases appear successful.
+- Replacement, new-device recovery and provider-session re-establishment
+  are not qualified. Do not retain or resend a token to make those cases
+  appear successful.
 
 ## Signed native intent and receipt reconciliation
 
@@ -83,6 +83,30 @@ custody recorded together. A lost provider reply is independently fenced, even
 if the local dispatch reservation later disappears.
 
 This is not the existing native durable refresh-delivery protocol and does not
-yet qualify privacy-only refresh, registered logout, new-device recovery or
+yet qualify privacy-only refresh, new-device recovery or
 expiry of the provider session itself. It does not make a provider refresh
 credential interchangeable with any Lovelies auth input.
+
+## Registered logout
+
+The combined test lane accepts either no body or native empty JSON. The signed
+app bearer alone selects the current session. No client-provided identifiers
+or provider credentials are accepted. The existing app retirement, including
+its device lifecycle scope and independently journaled retirement facts, runs
+in the same transaction as the managed custody state change. Only then can a
+durably fenced provider request retire that one provider session.
+
+An affirmative provider response is not enough: the exact prior provider
+session must also no longer be current on readback before this route confirms
+logout and erases its encrypted credentials. The v21 presence probe measures
+current authority, not physical row absence; hosted qualification must confirm
+the provider contract and distinguish retirement from a temporary ban. A lost reply or unretired provider session
+leaves encrypted custody quarantined; the app session stays revoked and a
+repeat of its old credential cannot dispatch another logout. The registered
+profile is not deleted and the provider logout is not global.
+
+This proves terminal revocation, not a complete sign-out and sign-back-in
+journey. The current returning lane requires live existing provider custody;
+it cannot re-establish that custody after completed logout. Re-establishing a
+session safely for the same account, independent of the retired credential,
+and qualifying native and web wire behavior remain release gates.
