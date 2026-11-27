@@ -837,3 +837,59 @@ test('managed JS bootstrap survives a lost HTTP reply without a second identity 
   assert.equal(after.length,before.length+1);
   assert.equal(f.calls(),1);
 });
+
+for(const loseReply of [false,true])test(`managed JS refresh ${loseReply?'fails closed after a lost success':'rotates an expired predecessor'} without a second provider call`,async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  const baseUrl='https://fixture.invalid/functions/v1/lovelies-api';
+  const handler=createCombinedQualificationHandler(createApp(f.db,f.context.env,f.config.now),f.custody);
+  const reservations=new Map(),signupKey=randomUUID();
+  let initial,rotations=0;
+  const fetch=async(url,init)=>{
+    const request=new Request(url,init);
+    const path=new URL(url).pathname;
+    if(path.endsWith('/auth/anonymous')){
+      const response=await handler(request);
+      initial=await response.clone().json();
+      return response;
+    }
+    if(path.endsWith('/auth/session/refresh')){
+      assert.equal(request.headers.get('authorization'),null);
+      const body=await request.clone().json();
+      assert.equal(body.refresh_token,initial.refresh_token);
+      assert.deepEqual(Object.keys(body).sort(),['operation_key','refresh_token']);
+      assert.equal(body.operation_key,[...reservations.values()][0].operationKey);
+      rotations++;
+      const response=await handler(request);
+      assert.equal(response.status,200);
+      if(loseReply){await response.body.cancel();throw new Error('lost response');}
+      return response;
+    }
+    return handler(request);
+  };
+  const client=new LoveliesBackendClient({baseUrl,fetch,now:()=>f.clock.at,
+    managedSignupJournal:{async loadOrCreate(){return signupKey;}},
+    managedRefreshJournal:{async reserve(intent){
+      const token=JSON.parse(Buffer.from(initial.access_token.split('.')[1],'base64url').toString());
+      assert.deepEqual(Object.keys(intent).sort(),['accountId','apiUrl','operationKey','predecessorRefreshSha256','predecessorSessionId']);
+      assert.equal(intent.accountId,initial.account_id);
+      assert.equal(intent.predecessorSessionId,token.jti);
+      assert.equal(intent.apiUrl,baseUrl);
+      assert.match(intent.predecessorRefreshSha256,/^[a-f0-9]{64}$/);
+      assert(!JSON.stringify(intent).includes(initial.refresh_token));
+      if(reservations.has(intent.predecessorRefreshSha256))return false;
+      reservations.set(intent.predecessorRefreshSha256,intent);
+      return true;
+    }}});
+  const original=await client.startAnonymous();
+  f.clock.at+=901000;
+  if(loseReply){
+    await assert.rejects(client.refresh(),{code:'network_unavailable'});
+    assert.equal(client.session,null);
+    await assert.rejects(client.refresh(),{code:'authentication_required'});
+  }else{
+    assert.equal((await client.refresh()).accountId,original.accountId);
+    assert.equal((await client.current()).user_id,original.accountId);
+  }
+  assert.equal(rotations,1);
+  assert.equal(f.refreshCalls(),1);
+});

@@ -13,7 +13,8 @@ export { faceSigningBytes, faceCapturePayload, faceCompletionPayload } from './f
 /**
  * @typedef {{accountId:string,roles:string[],authMethod:'anonymous'|'registered_face',authenticated:boolean,expiresAt:number,appReview:boolean,epoch:number}} SessionSummary
  * @typedef {{accountId:string,source:'personal',action:string,operationKey:string,payload:object}} OperationIntent
- * @typedef {{baseUrl:string,mediaOrigin?:string,fetch?:typeof globalThis.fetch,timeoutMs?:number,maxJsonBytes?:number,maxPreviewBytes?:number,now?:()=>number,onOperationPrepared?:(intent:OperationIntent)=>Promise<void>|void,managedSignupJournal?:{loadOrCreate:(apiUrl:string)=>Promise<string>}}} ClientOptions
+ * @typedef {{baseUrl:string,mediaOrigin?:string,fetch?:typeof globalThis.fetch,timeoutMs?:number,maxJsonBytes?:number,maxPreviewBytes?:number,now?:()=>number,onOperationPrepared?:(intent:OperationIntent)=>Promise<void>|void,managedSignupJournal?:{loadOrCreate:(apiUrl:string)=>Promise<string>},managedRefreshJournal?:{reserve:(intent:Readonly<ManagedRefreshIntent>)=>Promise<boolean>}}} ClientOptions
+ * @typedef {{apiUrl:string,accountId:string,predecessorSessionId:string,predecessorRefreshSha256:string,operationKey:string}} ManagedRefreshIntent
  * @typedef {{id:string,name:string,identity_state:'anonymous'|'registered_face',status:'active'|'deleted',matching_status:'active'|'paused'|'absent'|null,roles:string[],created_at:number,active_sessions:number,open_support:number,open_reports:number,pending_privacy:number}} AdminUserSummary
  * @typedef {{users:AdminUserSummary[],page:{limit:number,has_more:boolean,next_cursor:string|null}}} AdminUserPage
  * @typedef {{id:string,auth_method:'anonymous'|'registered_face',created_at:number,expires_at:number,status:'active'|'refreshable'|'expired'|'revoked'}} AdminSession
@@ -108,20 +109,22 @@ function adminUserDetail(value, accountId) {
  * Server authorization remains authoritative; no local role or match grants access.
  */
 export class LoveliesBackendClient {
-  #base; #apiPrefix; #mediaOrigin; #fetch; #timeout; #jsonLimit; #previewLimit; #now; #prepared; #managedSignupJournal; #signupRunning = false;
+  #base; #apiPrefix; #mediaOrigin; #fetch; #timeout; #jsonLimit; #previewLimit; #now; #prepared; #managedSignupJournal; #signupRunning = false; #managedRefreshJournal; #managedRefreshRunning = false;
   #credentials = null; #epoch = 0; #requests = new Set(); #busy = false;
   #snapshots = new Map(); #previews = new Map(); #operations = new Map();
   #faceChallenges = new Map();
 
   /** @param {ClientOptions} options */
-  constructor({ baseUrl, mediaOrigin, fetch = globalThis.fetch, timeoutMs = 20000, maxJsonBytes = 2 * 1024 * 1024, maxPreviewBytes = 4 * 1024 * 1024, now = Date.now, onOperationPrepared, managedSignupJournal } = {}) {
+  constructor({ baseUrl, mediaOrigin, fetch = globalThis.fetch, timeoutMs = 20000, maxJsonBytes = 2 * 1024 * 1024, maxPreviewBytes = 4 * 1024 * 1024, now = Date.now, onOperationPrepared, managedSignupJournal, managedRefreshJournal } = {}) {
     const location = apiLocation(baseUrl);
     this.#base = location.origin; this.#apiPrefix = location.prefix;
     this.#mediaOrigin = origin(mediaOrigin ?? location.origin);
     if (typeof fetch !== 'function' || typeof now !== 'function' || (onOperationPrepared != null && typeof onOperationPrepared !== 'function')) fail('invalid_client_options');
     if (managedSignupJournal !== undefined && (!managedSignupJournal || typeof managedSignupJournal.loadOrCreate !== 'function')) fail('invalid_client_options');
     this.#fetch = fetch; this.#now = now; this.#prepared = onOperationPrepared;
+    if (managedRefreshJournal !== undefined && (!managedRefreshJournal || typeof managedRefreshJournal.reserve !== 'function')) fail('invalid_client_options');
     this.#managedSignupJournal = managedSignupJournal;
+    this.#managedRefreshJournal = managedRefreshJournal;
     this.#timeout = integer(timeoutMs, 1, 60000);
     this.#jsonLimit = integer(maxJsonBytes, 1, 2 * 1024 * 1024);
     this.#previewLimit = integer(maxPreviewBytes, 1, 4 * 1024 * 1024);
@@ -272,7 +275,48 @@ export class LoveliesBackendClient {
     this.#credentials.roles = roles(result.roles);
     return freeze(copy(result));
   }
+  async #refreshManaged() {
+    if (this.#managedRefreshRunning) fail('managed_refresh_in_progress');
+    const scope = this.#scope(true, true), previous = this.#credentials;
+    const predecessorSessionId = uuid(previous.sessionId), refreshToken = previous.refreshToken;
+    if (typeof refreshToken !== 'string' || !/^lvs_[A-Za-z0-9_-]{43}$/.test(refreshToken)) fail('refresh_invalid');
+    this.#managedRefreshRunning = true;
+    let dispatched = false;
+    try {
+      const input = new TextEncoder().encode(refreshToken);
+      let fingerprint;
+      try {
+        fingerprint = Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', input)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      } finally { input.fill(0); }
+      this.#assert(scope);
+      const operationKey = globalThis.crypto.randomUUID();
+      let admitted;
+      try {
+        admitted = await this.#managedRefreshJournal.reserve(freeze({ apiUrl: this.#base + this.#apiPrefix,
+          accountId: scope.accountId, predecessorSessionId, predecessorRefreshSha256: fingerprint, operationKey }));
+      } catch { fail('managed_refresh_journal_unavailable'); }
+      this.#assert(scope);
+      if (admitted !== true) {
+        this.clearSession();
+        fail('managed_refresh_requires_reconciliation');
+      }
+      dispatched = true;
+      const result = await this.#request('/auth/session/refresh', { method: 'POST', scope, token: null,
+        body: { operation_key: operationKey, refresh_token: refreshToken } });
+      const next = credentials(result, this.#now());
+      if (next.accountId !== scope.accountId || next.authMethod !== previous.authMethod || uuid(next.sessionId) === predecessorSessionId ||
+          typeof next.refreshToken !== 'string' || !/^lvs_[A-Za-z0-9_-]{43}$/.test(next.refreshToken) || next.refreshToken === refreshToken) fail('managed_refresh_response_invalid');
+      this.#assert(scope); this.#abortReads(); this.#credentials = next;
+      return this.session;
+    } catch (problem) {
+      // An admitted predecessor may already be retired. Never reuse it or
+      // clear a different session that arrived while this request was pending.
+      if (dispatched && this.#epoch === scope.epoch && this.#credentials === previous) this.clearSession();
+      throw problem;
+    } finally { this.#managedRefreshRunning = false; }
+  }
   async refresh() {
+    if (this.#managedRefreshJournal) return this.#refreshManaged();
     const scope = this.#scope(true, true), refreshToken = this.#credentials.refreshToken;
     const result = await this.#request('/auth/session/refresh', { method: 'POST', scope, body: refreshToken ? { refresh_token: refreshToken } : undefined });
     const next = credentials(result, this.#now());

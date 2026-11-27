@@ -190,3 +190,22 @@ A replacement anonymous account after an acknowledged account deletion is
 not qualified by this work: clearing local credentials or app state is not
 authorization to discard a retained signup intent. A future recovery path
 must explicitly resolve the previous account and attempt before a new one.
+
+### Managed session refresh qualification (v21 only)
+
+Opt in with `managedRefreshJournal: { reserve(intent) }` independently of
+signup. Atomically persist the reservation before returning strict `true`;
+allow at most one admission per exact API URL and predecessor refresh SHA-256.
+Retain the predecessor session ID and account ID with the UUIDv4 request key for
+reconciliation. Return `false` for any existing admission, including one that
+might not have reached the server. Do not discard it when the app restarts,
+logs out, or encounters an error. This journal contains no bearer or refresh
+credential. Keep the digest and identifiers in protected storage.
+
+The client sends only the exact app refresh credential and request UUID, not
+an access JWT or caller-selected session ID. It never retries an admitted
+request; ambiguous delivery retires only that predecessor locally. A response
+that keeps the old session or refresh credential is not accepted. Same-account
+recovery and fresh sign-in are separate from this one-dispatch protocol. The
+SDK expects the host to provide durable storage; the legacy refresh path is
+unchanged and must not be used as a fallback for the v21 endpoint.

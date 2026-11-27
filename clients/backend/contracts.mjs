@@ -103,7 +103,7 @@ export function credentials(value, now) {
   const refreshToken = value.refresh_token == null ? null : text(value.refresh_token, 512);
   const grantedRoles = roles(value.roles);
   if (value.auth_method === 'anonymous' && JSON.stringify(grantedRoles) !== '["user"]') fail('auth_response_invalid');
-  return { token, refreshToken, accountId, roles: grantedRoles, authMethod: value.auth_method, expiresAt: Math.min(now + seconds * 1000, tokenExpiry), appReview: value.app_review === true };
+  return { token, refreshToken, accountId, sessionId: claims.jti, roles: grantedRoles, authMethod: value.auth_method, expiresAt: Math.min(now + seconds * 1000, tokenExpiry), appReview: value.app_review === true };
 }
 
 /** @typedef {'personal'} ShareSource */

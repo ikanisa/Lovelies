@@ -448,3 +448,79 @@ test('starting managed anonymous enrollment does not clear a registered session'
   assert.deepEqual(f.client.session, before);
   assert.equal(f.calls.some((call) => call.path === '/auth/anonymous'), false);
 });
+
+function managedRefreshAuth(session,letter) {
+  const value=auth(ACCOUNT,'anonymous');
+  const head=JSON.parse(atob(value.access_token.split('.')[1]));
+  const body=btoa(JSON.stringify({...head,jti:session}));
+  return {...value,access_token:value.access_token.split('.')[0]+'.'+body+'.synthetic',refresh_token:'lvs_'+letter.repeat(43)};
+}
+
+test('managed refresh honors a durable dispatch denial and emits no bearer or replacement request',async()=>{
+  const first=managedRefreshAuth(ID(90),'a');
+  const reservations=[];
+  const f=fixture({'/auth/anonymous':()=>Response.json(first)},{
+    managedRefreshJournal:{async reserve(intent){ reservations.push(intent);return false; }}
+  });
+  await f.client.startAnonymous();
+  await assert.rejects(f.client.refresh(),{code:'managed_refresh_requires_reconciliation'});
+  assert.equal(f.client.session,null);
+  assert.equal(f.calls.length,1);
+  assert.equal(reservations[0].predecessorSessionId,ID(90));
+  assert(!JSON.stringify(reservations[0]).includes(first.refresh_token));
+});
+
+test('managed refresh does not publish a response that reuses the predecessor session or secret',async()=>{
+  const first=managedRefreshAuth(ID(90),'a');
+  for(const bad of [managedRefreshAuth(ID(90),'b'),managedRefreshAuth(ID(91),'a')]){
+    const f=fixture({'/auth/anonymous':()=>Response.json(first),'/auth/session/refresh':()=>Response.json(bad)},{
+      managedRefreshJournal:{async reserve(){return true;}}
+    });
+    await f.client.startAnonymous();
+    await assert.rejects(f.client.refresh(),{code:'managed_refresh_response_invalid'});
+    assert.equal(f.client.session,null);
+    assert.equal(f.calls.at(-1).headers.authorization,undefined);
+    assert.match(f.calls.at(-1).body.operation_key,/^[0-9a-f-]{36}$/);
+  }
+});
+
+test('managed refresh serializes concurrent requests and fences logout before durable admission',async()=>{
+  const first=managedRefreshAuth(ID(90),'a');
+  let notify,finish;
+  const started=new Promise(resolve=>{notify=resolve;});
+  const f=fixture({'/auth/anonymous':()=>Response.json(first)},{
+    managedRefreshJournal:{reserve(){notify();return new Promise(resolve=>{finish=resolve;});}}
+  });
+  await f.client.startAnonymous();
+  const pending=f.client.refresh();
+  await started;
+  await assert.rejects(f.client.refresh(),{code:'managed_refresh_in_progress'});
+  f.client.clearSession();
+  finish(true);
+  await assert.rejects(pending,{code:'session_changed'});
+  assert.equal(f.calls.length,1);
+});
+
+test('recreated client cannot admit a previous refresh credential even though it still has the old session',async()=>{
+  const first=managedRefreshAuth(ID(90),'a');
+  const reserved=new Map();
+  const managedRefreshJournal={async reserve(intent){
+    const scope=intent.apiUrl+'|'+intent.predecessorRefreshSha256;
+    if(reserved.has(scope))return false;
+    reserved.set(scope,intent.operationKey);
+    return true;
+  }};
+  const make=()=>fixture({
+    '/auth/anonymous':()=>Response.json(first),
+    '/auth/session/refresh':()=>{throw new Error('uncertain outcome');}
+  },{managedRefreshJournal});
+  const original=make();
+  await original.client.startAnonymous();
+  await assert.rejects(original.client.refresh(),{code:'network_unavailable'});
+  assert.equal(original.calls.filter(x=>x.path==='/auth/session/refresh').length,1);
+  const reopened=make(); // Fixture restores the same old credentials, not a live signup.
+  await reopened.client.startAnonymous();
+  await assert.rejects(reopened.client.refresh(),{code:'managed_refresh_requires_reconciliation'});
+  assert.equal(reopened.calls.filter(x=>x.path==='/auth/session/refresh').length,0);
+  assert.equal(reserved.size,1);
+});
