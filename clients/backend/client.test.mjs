@@ -405,3 +405,46 @@ test('face response cannot change the existing reference or account, and missing
   await assert.rejects(missing.client.startFaceRegistration({ devicePublicJwk: await crypto.subtle.exportKey('jwk', keys.publicKey), policyVersion: 'synthetic-policy-v1' }), { status: 503 });
   assert.equal(missing.client.session.authenticated, false);
 });
+
+test('managed signup does not send a request until a journal returns a valid persisted key', async () => {
+  const operation_key = 'e263d27a-a911-45d4-ac34-41a1a4a883f6';
+  let save;
+  const f = fixture({}, { managedSignupJournal: { loadOrCreate: (api) => {
+    assert.equal(api, 'https://lovelies.api.ikanisa.com');
+    return new Promise((resolve) => { save = resolve; });
+  } } });
+  const pending = f.client.startAnonymous();
+  await assert.rejects(f.client.startAnonymous(), { code: 'anonymous_signup_in_progress' });
+  assert.equal(f.calls.length, 0);
+  save(operation_key);
+  assert.equal((await pending).accountId, ACCOUNT);
+  assert.deepEqual(f.calls[0].body, { operation_key });
+  assert.equal(f.calls[0].headers.authorization, undefined);
+  assert.equal((await f.client.startAnonymous()).accountId, ACCOUNT);
+  assert.equal(f.calls.length, 1);
+});
+
+test('managed signup fails closed on a journal failure, invalid key, or cleared scope', async () => {
+  const unavailable = fixture({}, { managedSignupJournal: { async loadOrCreate() { throw new Error('disk failure'); } } });
+  await assert.rejects(unavailable.client.startAnonymous(), { code: 'anonymous_signup_journal_unavailable' });
+  assert.equal(unavailable.calls.length, 0);
+  const invalid = fixture({}, { managedSignupJournal: { async loadOrCreate() { return 'e263d27a-a911-55d4-ac34-41a1a4a883f6'; } } });
+  await assert.rejects(invalid.client.startAnonymous(), { code: 'anonymous_signup_journal_invalid' });
+  assert.equal(invalid.calls.length, 0);
+  let save;
+  const cleared = fixture({}, { managedSignupJournal: { loadOrCreate: () => new Promise((resolve) => { save = resolve; }) } });
+  const pending = cleared.client.startAnonymous();
+  cleared.client.clearSession();
+  save('e263d27a-a911-45d4-ac34-41a1a4a883f6');
+  await assert.rejects(pending, { code: 'session_changed' });
+  assert.equal(cleared.calls.length, 0);
+});
+
+test('starting managed anonymous enrollment does not clear a registered session', async () => {
+  const f = fixture({}, { managedSignupJournal: { async loadOrCreate() { assert.fail('registered session must not access signup journal'); } } });
+  await login(f.client);
+  const before = f.client.session;
+  await assert.rejects(f.client.startAnonymous(), { code: 'registered_session_active' });
+  assert.deepEqual(f.client.session, before);
+  assert.equal(f.calls.some((call) => call.path === '/auth/anonymous'), false);
+});

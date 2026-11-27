@@ -156,3 +156,20 @@ remain under `clients/backend/preimages/20261013-cloudflare-anonymous-face/`;
 they do not prove the changed active authentication contract.
 No tests or builds were executed by this client's author. The integration
 owner records the concrete QA result separately.
+
+### Managed anonymous signup qualification (v21 only)
+
+Supply `managedSignupJournal: { loadOrCreate(apiUrl) }` only for the
+explicitly qualified v21 route. The host must atomically load or durably
+create a lowercase UUIDv4 keyed by the exact API URL, and return it only
+after persistence succeeds. It must coordinate concurrent clients sharing
+that storage. Do not use a generated-on-every-call fallback or enable this
+option against the deployed legacy contract.
+
+Only the operation key is sent, not a previous session or account ID. The
+client never clears the saved intent, including on logout, timeout, or a lost
+response. A subsequent instance consults the same journal. A repeated key
+does not recover credentials, and an unresolved operation requires a separate
+account-safe recovery process, not a new signup key. The qualification test
+uses a retained fixture journal to simulate client restart; the SDK does not
+supply storage for deployed browser/mobile hosts.

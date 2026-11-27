@@ -796,3 +796,44 @@ test('shared JavaScript client completes signed v21 returning login and exact lo
   assert.equal(logoutCalls,1);
   assert.equal((await f.bindings())[0].state,'retired');
 });
+
+test('managed JS bootstrap survives a lost HTTP reply without a second identity or credential delivery',async t=>{
+  const f=await setup(t,{validityMs:1800000});
+  const baseUrl='https://fixture.invalid/functions/v1/lovelies-api';
+  const handler=createCombinedQualificationHandler(createApp(f.db,f.context.env,f.config.now),f.custody);
+  const attempts=new Map(),wire=[];
+  const managedSignupJournal={async loadOrCreate(api){
+    assert.equal(api,baseUrl);
+    if(!attempts.has(api))attempts.set(api,randomUUID());
+    return attempts.get(api);
+  }};
+  let lost=true;
+  const transport=async(url,init)=>{
+    const request=new Request(url,init);
+    const body=await request.clone().json();
+    assert.equal(body.operation_key,attempts.get(baseUrl));
+    assert.equal(request.headers.get('authorization'),null);
+    wire.push(body.operation_key);
+    const response=await handler(request);
+    if(lost){
+      lost=false;
+      assert.equal(response.status,201);
+      await response.body.cancel();
+      throw new Error('simulated lost HTTP response');
+    }
+    return response;
+  };
+  const client=()=>new LoveliesBackendClient({baseUrl,managedSignupJournal,fetch:transport});
+  const before=await privateRows(f.h,'SELECT id FROM lovelies_private.accounts');
+  const first=client();
+  await assert.rejects(first.startAnonymous(),{code:'network_unavailable'});
+  assert.equal(first.session,null);
+  const restarted=client();
+  await assert.rejects(restarted.startAnonymous(),{code:'managed_auth_signup_outcome_unresolved'});
+  assert.equal(restarted.session,null);
+  assert.equal(wire.length,2);
+  assert.equal(wire[0],wire[1]);
+  const after=await privateRows(f.h,'SELECT id FROM lovelies_private.accounts');
+  assert.equal(after.length,before.length+1);
+  assert.equal(f.calls(),1);
+});

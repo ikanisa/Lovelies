@@ -13,7 +13,7 @@ export { faceSigningBytes, faceCapturePayload, faceCompletionPayload } from './f
 /**
  * @typedef {{accountId:string,roles:string[],authMethod:'anonymous'|'registered_face',authenticated:boolean,expiresAt:number,appReview:boolean,epoch:number}} SessionSummary
  * @typedef {{accountId:string,source:'personal',action:string,operationKey:string,payload:object}} OperationIntent
- * @typedef {{baseUrl:string,mediaOrigin?:string,fetch?:typeof globalThis.fetch,timeoutMs?:number,maxJsonBytes?:number,maxPreviewBytes?:number,now?:()=>number,onOperationPrepared?:(intent:OperationIntent)=>Promise<void>|void}} ClientOptions
+ * @typedef {{baseUrl:string,mediaOrigin?:string,fetch?:typeof globalThis.fetch,timeoutMs?:number,maxJsonBytes?:number,maxPreviewBytes?:number,now?:()=>number,onOperationPrepared?:(intent:OperationIntent)=>Promise<void>|void,managedSignupJournal?:{loadOrCreate:(apiUrl:string)=>Promise<string>}}} ClientOptions
  * @typedef {{id:string,name:string,identity_state:'anonymous'|'registered_face',status:'active'|'deleted',matching_status:'active'|'paused'|'absent'|null,roles:string[],created_at:number,active_sessions:number,open_support:number,open_reports:number,pending_privacy:number}} AdminUserSummary
  * @typedef {{users:AdminUserSummary[],page:{limit:number,has_more:boolean,next_cursor:string|null}}} AdminUserPage
  * @typedef {{id:string,auth_method:'anonymous'|'registered_face',created_at:number,expires_at:number,status:'active'|'refreshable'|'expired'|'revoked'}} AdminSession
@@ -108,18 +108,20 @@ function adminUserDetail(value, accountId) {
  * Server authorization remains authoritative; no local role or match grants access.
  */
 export class LoveliesBackendClient {
-  #base; #apiPrefix; #mediaOrigin; #fetch; #timeout; #jsonLimit; #previewLimit; #now; #prepared;
+  #base; #apiPrefix; #mediaOrigin; #fetch; #timeout; #jsonLimit; #previewLimit; #now; #prepared; #managedSignupJournal; #signupRunning = false;
   #credentials = null; #epoch = 0; #requests = new Set(); #busy = false;
   #snapshots = new Map(); #previews = new Map(); #operations = new Map();
   #faceChallenges = new Map();
 
   /** @param {ClientOptions} options */
-  constructor({ baseUrl, mediaOrigin, fetch = globalThis.fetch, timeoutMs = 20000, maxJsonBytes = 2 * 1024 * 1024, maxPreviewBytes = 4 * 1024 * 1024, now = Date.now, onOperationPrepared } = {}) {
+  constructor({ baseUrl, mediaOrigin, fetch = globalThis.fetch, timeoutMs = 20000, maxJsonBytes = 2 * 1024 * 1024, maxPreviewBytes = 4 * 1024 * 1024, now = Date.now, onOperationPrepared, managedSignupJournal } = {}) {
     const location = apiLocation(baseUrl);
     this.#base = location.origin; this.#apiPrefix = location.prefix;
     this.#mediaOrigin = origin(mediaOrigin ?? location.origin);
     if (typeof fetch !== 'function' || typeof now !== 'function' || (onOperationPrepared != null && typeof onOperationPrepared !== 'function')) fail('invalid_client_options');
+    if (managedSignupJournal !== undefined && (!managedSignupJournal || typeof managedSignupJournal.loadOrCreate !== 'function')) fail('invalid_client_options');
     this.#fetch = fetch; this.#now = now; this.#prepared = onOperationPrepared;
+    this.#managedSignupJournal = managedSignupJournal;
     this.#timeout = integer(timeoutMs, 1, 60000);
     this.#jsonLimit = integer(maxJsonBytes, 1, 2 * 1024 * 1024);
     this.#previewLimit = integer(maxPreviewBytes, 1, 4 * 1024 * 1024);
@@ -236,12 +238,31 @@ export class LoveliesBackendClient {
 
   /** Account bootstrap only. It grants no gallery, media or sharing authority. */
   async startAnonymous() {
+    if (this.#signupRunning) fail('anonymous_signup_in_progress');
+    if (this.#managedSignupJournal && this.#credentials) {
+      if (this.#credentials.authMethod !== 'anonymous') fail('registered_session_active');
+      if (this.#credentials.expiresAt <= this.#now()) fail('session_expired');
+      return this.session;
+    }
     this.clearSession(); const scope = { epoch: this.#epoch };
-    const result = await this.#request('/auth/anonymous', { method: 'POST', body: {}, scope });
-    const next = credentials(result, this.#now());
-    if (next.authMethod !== 'anonymous') fail('auth_response_invalid');
-    this.#assert(scope); this.#credentials = next;
-    return this.session;
+    this.#signupRunning = true;
+    try {
+      let body = {};
+      if (this.#managedSignupJournal) {
+        let key;
+        try {
+          key = await this.#managedSignupJournal.loadOrCreate(this.#base + this.#apiPrefix);
+        } catch { fail('anonymous_signup_journal_unavailable'); }
+        this.#assert(scope);
+        if (typeof key !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key)) fail('anonymous_signup_journal_invalid');
+        body = { operation_key: key };
+      }
+      const result = await this.#request('/auth/anonymous', { method: 'POST', body, scope });
+      const next = credentials(result, this.#now());
+      if (next.authMethod !== 'anonymous') fail('auth_response_invalid');
+      this.#assert(scope); this.#credentials = next;
+      return this.session;
+    } finally { this.#signupRunning = false; }
   }
   /** The current account endpoint is GET /me. */
   async current() {
