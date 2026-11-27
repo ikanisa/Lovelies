@@ -188,6 +188,54 @@ private actor ConnectionFixture: NativeTransport {
     }
 }
 
+private actor ManagedRefreshFixture: NativeTransport {
+    enum Outcome { case success, missingReply, differentAccount, sameSession }
+    let secrets: MemorySecrets
+    let outcome: Outcome
+    let originalSession: String
+    let originalToken: String
+    private(set) var calls = 0
+    private(set) var signupCalls = 0
+    init(_ secrets: MemorySecrets, _ outcome: Outcome, session: String, token: String) {
+        self.secrets = secrets; self.outcome = outcome; originalSession = session; originalToken = token
+    }
+    nonisolated func cancelPending() {}
+    static func wire(account: String = ConnectionFixture.account, method: String = "anonymous",
+                     session: String, token: String, delta: Int = 900) throws -> WireValue {
+        let body: WireValue = .object(["jti": .string(session), "sub": .string(account),
+            "auth_method": .string(method), "exp": .integer(Int(Date().timeIntervalSince1970) + delta)])
+        return .object(["access_token": .string("fixture." + (try body.encoded()).base64URL + ".signature"),
+            "refresh_token": .string(token), "account_id": .string(account), "auth_method": .string(method),
+            "roles": .strings(["user"]), "expires_in": .integer(900)])
+    }
+    func send(_ request: URLRequest, limit: Int) async throws -> NativeHTTPReply {
+        let path = request.url!.path
+        let response: WireValue
+        if path == "/auth/session/refresh" {
+            let body = try WireValue.decoded(request.httpBody ?? Data())
+            guard request.value(forHTTPHeaderField: "Authorization") == nil,
+                  let keys = body.object?.keys, Set(keys) == ["operation_key", "refresh_token"],
+                  body["refresh_token"].string == originalToken,
+                  let key = body["operation_key"].string, UUID(uuidString: key) != nil,
+                  let journal = try secrets.read("managed-session-refresh-v21"),
+                  let protected = String(data: journal, encoding: .utf8), protected.contains(key),
+                  protected.contains(originalSession), !protected.contains(originalToken)
+            else { throw NativeAPIError.invalidResponse }
+            calls += 1
+            if outcome == .missingReply { throw URLError(.timedOut) }
+            response = try Self.wire(account: outcome == .differentAccount ? ConnectionFixture.other : ConnectionFixture.account,
+                session: outcome == .sameSession ? originalSession : UUID().uuidString.lowercased(), token: "lvs_" + String(repeating: "B", count: 43))
+        } else if path == "/me" {
+            guard request.value(forHTTPHeaderField: "Authorization") != nil else { throw NativeAPIError.invalidResponse }
+            response = .object(["user_id": .string(ConnectionFixture.account), "auth_method": .string("anonymous"), "authenticated": .bool(false)])
+        } else {
+            if path == "/auth/anonymous" { signupCalls += 1 }
+            throw NativeAPIError.invalidResponse
+        }
+        return NativeHTTPReply(status: 200, headers: ["content-type": "application/json"], data: try response.encoded())
+    }
+}
+
 @main struct NativeConnectionTests {
     static var checks = 0
     static func assert(_ condition: @autoclosure () -> Bool, _ label: String) throws {
@@ -237,8 +285,54 @@ private actor ConnectionFixture: NativeTransport {
         let fencedKeys = await fixture.signupKeys
         try assert(fencedKeys == keys, "wrong-origin and legacy downgrade dispatch nothing")
     }
+    private static func checkManagedRefresh() async throws {
+        let endpoint = URL(string: "https://fixture.invalid")!
+        let originalToken = "lvs_" + String(repeating: "A", count: 43)
+        let originalSession = UUID().uuidString.lowercased()
+        for outcome in [ManagedRefreshFixture.Outcome.success, .missingReply, .differentAccount, .sameSession] {
+            let secrets = MemorySecrets(), fixture = ManagedRefreshFixture(secrets, outcome, session: originalSession, token: originalToken)
+            let original = try NativeCredentials(ManagedRefreshFixture.wire(session: originalSession, token: originalToken))
+            let bytes = try JSONEncoder().encode(original)
+            try secrets.write("credentials", data: bytes)
+            func client(_ url: URL, managed: Bool = true) -> BackendRepository {
+                BackendRepository(origin: url, transport: fixture, secrets: secrets, signer: SoftwareSigner(), managedSessionRefresh: managed)
+            }
+            let initial = client(endpoint)
+            _ = try await initial.bootstrap()
+            if outcome == .success {
+                try await initial.refresh()
+                let stored = try JSONDecoder().decode(NativeCredentials.self, from: secrets.read("credentials")!)
+                let held = try secrets.read("managed-session-refresh-v21")
+                try assert(stored.refresh_token != originalToken && held == nil, "managed successor is durable before its receipt is removed")
+            } else {
+                try await rejects("unconfirmed rotation cannot publish a successor") { try await initial.refresh() }
+                let unavailable = await initial.summary(), persisted = try secrets.read("credentials")
+                try assert(unavailable == nil && persisted == nil, "retire only the uncertain predecessor")
+                let restarted = client(endpoint)
+                try await rejects("unconfirmed guest refresh cannot start another account") { _ = try await restarted.bootstrap() }
+                // Mimic an interrupted deletion: startup still fences the saved predecessor.
+                try secrets.write("credentials", data: bytes)
+                try await rejects("recreated repository may not replay the preserved original") { _ = try await restarted.bootstrap() }
+                try await rejects("wrong API path cannot reuse the protected refresh journal") {
+                    _ = try await client(URL(string: "https://fixture.invalid/another-api")!).bootstrap()
+                }
+                try await rejects("legacy mode cannot dispatch an old protocol after managed rotation") { _ = try await client(endpoint, managed: false).bootstrap() }
+            }
+            let calls = await fixture.calls, signupCalls = await fixture.signupCalls
+            try assert(calls == 1 && signupCalls == 0, "each original refresh is dispatched exactly once without replacement signup")
+        }
+        let secrets = MemorySecrets(), fixture = ManagedRefreshFixture(secrets, .success, session: originalSession, token: originalToken)
+        let expired = try NativeCredentials(ManagedRefreshFixture.wire(session: originalSession, token: originalToken, delta: -30),
+                                            now: Date().addingTimeInterval(-120))
+        try secrets.write("credentials", data: JSONEncoder().encode(expired))
+        let resumed = BackendRepository(origin: endpoint, transport: fixture, secrets: secrets, signer: SoftwareSigner(), managedSessionRefresh: true)
+        let summary = try await resumed.bootstrap()
+        let calls = await fixture.calls
+        try assert(summary?.accountID == ConnectionFixture.account && calls == 1, "startup rotates an expired predecessor before /me")
+    }
     static func main() async throws {
         try await checkManagedSignup()
+        try await checkManagedRefresh()
         let (repository, fixture, secrets, signer) = make()
         let initial = try await repository.bootstrap()
         try assert(initial?.accountID == ConnectionFixture.account && initial?.authenticated == false, "automatic anonymous bootstrap")

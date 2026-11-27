@@ -235,16 +235,23 @@ actor BackendRepository {
     private let privateMediaClock: NativePrivateMediaClock
     private let managedAnonymousSignup: Bool
     private var managedBootstrapRunning = false
+    private let managedSessionRefresh: Bool
+    private var managedRefreshRunning = false
+    private static let managedRefreshSlot = "managed-session-refresh-v21"
+    private struct ManagedRefreshIntent: Codable {
+        let api, account, method, session, fingerprint, operation: String
+    }
     private static let managedSignupSlot = "managed-anonymous-signup-v1"
     private struct ManagedSignupIntent: Codable {
         let api: String
         let key: String
     }
-    init(origin: URL, transport: any NativeTransport = NativeURLTransport(), secrets: any NativeSecretStore = KeychainSecretStore(), signer: any NativeDeviceSigner = KeychainDeviceSigner(), uploadFiles: NativeUploadPrivateFiles = NativeUploadPrivateFiles(), uploadTransport: (any NativeUploadFileTransport)? = nil, privateMediaClock: NativePrivateMediaClock = .live, managedAnonymousSignup: Bool = false) {
+    init(origin: URL, transport: any NativeTransport = NativeURLTransport(), secrets: any NativeSecretStore = KeychainSecretStore(), signer: any NativeDeviceSigner = KeychainDeviceSigner(), uploadFiles: NativeUploadPrivateFiles = NativeUploadPrivateFiles(), uploadTransport: (any NativeUploadFileTransport)? = nil, privateMediaClock: NativePrivateMediaClock = .live, managedAnonymousSignup: Bool = false, managedSessionRefresh: Bool = false) {
         self.origin = origin; self.transport = transport; self.secrets = secrets; self.signer = signer; self.uploadFiles = uploadFiles
         self.uploadTransport = uploadTransport ?? NativeFileURLUploadTransport.shared
         self.privateMediaClock = privateMediaClock
         self.managedAnonymousSignup = managedAnonymousSignup
+        self.managedSessionRefresh = managedSessionRefresh
     }
     /// Reads existing vault slots only. No key or network work precedes the
     /// system's authorization of this exact interactive signing operation.
@@ -320,7 +327,7 @@ actor BackendRepository {
                       "face-enrollment-journal": 32 * 1024, "ordinary-face-login-journal": 32 * 1024,
                       "account-recovery-journal": 32 * 1024, "face-profile-lifecycle": 128 * 1024,
                       "retired-account-recoveries": 512 * 1024, "retired-face-profile-controls": 2 * 1024 * 1024,
-                      "refresh-delivery-journal-v1": 128 * 1024, "guest-deletion-receipt": 16 * 1024,
+                      "refresh-delivery-journal-v1": 128 * 1024, Self.managedRefreshSlot: 40 * 1024, "guest-deletion-receipt": 16 * 1024,
                       "registered-deletion-receipt": 32 * 1024, "audience-suspended-authority": 32 * 1024]
         for (name, maximum) in limits {
             if let bytes = try secrets.read(name) {
@@ -550,6 +557,8 @@ actor BackendRepository {
         guard scope.epoch == epoch, scope.account == nil || (scope.account == credentials?.account_id && scope.token == credentials?.access_token) else { throw NativeAPIError.sessionChanged }
     }
     private func readyScope(anonymous: Bool = false) async throws -> Scope {
+        if managedRefreshRunning { throw NativeAPIError.unavailable("managed_refresh_in_progress") }
+        if let previous = credentials { try assertManagedRefreshUsable(previous) }
         let delivery = try readRefreshDelivery()?.record
         if let delivery, delivery.suspended, let current = credentials {
             let previousSuccessor = try delivery.response.map(delivery.successor)
@@ -676,6 +685,7 @@ actor BackendRepository {
         return .object(["operation_key": .string(intent.key)])
     }
     func bootstrap() async throws -> NativeSessionSummary? {
+        guard !managedRefreshRunning else { throw NativeAPIError.unavailable("managed_refresh_in_progress") }
         if managedAnonymousSignup {
             guard !managedBootstrapRunning else { throw NativeAPIError.unavailable("anonymous_signup_in_progress") }
             managedBootstrapRunning = true
@@ -718,7 +728,12 @@ actor BackendRepository {
             return nil
         }
         if try restoreAudienceSuspension() { return nil }
-        try await restorePendingRefreshDelivery()
+        let managedRefresh = try readManagedRefresh()
+        if managedSessionRefresh {
+            guard try readRefreshDelivery() == nil else { throw NativeAPIError.unavailable("legacy_refresh_requires_reconciliation") }
+        } else {
+            try await restorePendingRefreshDelivery()
+        }
         if let lifecycle = faceLifecycle, lifecycle.blocksAlternateRecovery || accountRecovery == nil {
             // D04 precedes all lifecycle work. Signed lifecycle metadata never
             // substitutes for credentials or creates a replacement account.
@@ -758,12 +773,21 @@ actor BackendRepository {
             return nil
         }
         if let data = try secrets.read("credentials") {
-            credentials = try JSONDecoder().decode(NativeCredentials.self, from: data)
+            let previous = try JSONDecoder().decode(NativeCredentials.self, from: data)
+            do { try assertManagedRefreshUsable(previous) }
+            catch NativeAPIError.operationUnconfirmed where managedSessionRefresh && previous.authenticated {
+                // Do not expose a possibly consumed token or create a new account.
+                // The existing device key is the only local returning authority.
+                if try device() != nil { return nil }
+                throw NativeAPIError.authenticationRequired
+            }
+            credentials = previous
             do { if credentials!.expiresAt <= Date() { try await refresh() }; _ = try await current(); return summary() }
             catch NativeAPIError.denied(let status, let code) where status == 401 { if try readRefreshDelivery() != nil { throw NativeAPIError.denied(status, code) }; clearSession() }
         }
         if let held = try pendingAudienceMutation() { throw NativeAPIError.operationUnconfirmed(held.operationKey) }
         if try device() != nil { return nil } // Fresh verification, never a new anonymous account, recovers this retained handle.
+        if let held = managedRefresh.entries.last { throw NativeAPIError.operationUnconfirmed(held.operation) }
         if !recoveryArchives.isEmpty || !lifecycleArchives.isEmpty { return nil } // Retired attempts are known holds, never a reason to bootstrap another account.
         guard try !signer.hasRetainedKey() else { throw NativeAPIError.unsupported(String(localized: "This device has a retained face-verification key but its recovery record is unavailable. A replacement account cannot be created automatically.")) }
         let captured = Scope(epoch: epoch, account: nil, token: nil)
@@ -842,7 +866,90 @@ actor BackendRepository {
         guard let held else { throw NativeAPIError.operationUnconfirmed(saved.record.rotationKey) }
         credentials = held; epoch += 1; try await refresh()
     }
+    private static let managedRefreshTokenPattern = #"^lvs_[A-Za-z0-9_-]{43}$"#
+    private static func managedSessionID(_ value: NativeCredentials) throws -> String {
+        let parts = value.access_token.split(separator: ".")
+        guard parts.count == 3, let bytes = Data(base64URL: String(parts[1])), let claims = try? WireValue.decoded(bytes) else { throw NativeAPIError.invalidResponse }
+        return try claims.uuid("jti")
+    }
+    private func readManagedRefresh() throws -> (bytes: Data?, entries: [ManagedRefreshIntent]) {
+        guard let bytes = try secrets.read(Self.managedRefreshSlot) else { return (nil, []) }
+        guard managedSessionRefresh, bytes.count <= 40 * 1024,
+              let entries = try? JSONDecoder().decode([ManagedRefreshIntent].self, from: bytes),
+              !entries.isEmpty, entries.count <= 64, Set(entries.map(\.session)).count == entries.count,
+              entries.allSatisfy({ $0.api == origin.absoluteString && UUID(uuidString: $0.account) != nil && UUID(uuidString: $0.session) != nil &&
+                  ["anonymous", "registered_face"].contains($0.method) &&
+                  $0.operation.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#, options: .regularExpression) != nil &&
+                  $0.fingerprint.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil })
+        else { throw NativeAPIError.unavailable("managed_refresh_requires_reconciliation") }
+        return (bytes, entries)
+    }
+    private func assertManagedRefreshUsable(_ previous: NativeCredentials) throws {
+        let holds = try readManagedRefresh().entries
+        guard !holds.isEmpty else { return }
+        let session = try Self.managedSessionID(previous), digest = signer.sha256(Data(previous.refresh_token.utf8))
+        if let held = holds.first(where: { $0.session == session || $0.fingerprint == digest }) {
+            throw NativeAPIError.operationUnconfirmed(held.operation)
+        }
+    }
+    private func retireManagedRefresh(_ captured: Scope, previousBytes: Data) {
+        guard (try? check(captured)) != nil else { return }
+        // Do not erase a replacement session written while transport was pending.
+        _ = try? secrets.compareAndSwap("credentials", expected: previousBytes, replacement: nil)
+        epoch += 1; credentials = nil; audienceProjection = nil; audienceProjectionEpoch = nil
+        transport.cancelPending(); retireMedia()
+    }
+    private func refreshManagedSession() async throws {
+        guard !managedRefreshRunning else { throw NativeAPIError.unavailable("managed_refresh_in_progress") }
+        guard try readRefreshDelivery() == nil else { throw NativeAPIError.unavailable("legacy_refresh_requires_reconciliation") }
+        // These flows maintain separate credential journals. A v21 rotation
+        // must not change them until their own atomic handoff is integrated.
+        guard guestDeletion == nil, audienceSuspension == nil, enrollment == nil,
+              accountRecovery == nil, faceLifecycle == nil, ordinaryLogin == nil
+        else { throw NativeAPIError.unavailable("managed_refresh_lifecycle_requires_reconciliation") }
+        let captured = try scope(anonymous: true, expired: true)
+        guard let original = credentials, let previousBytes = try secrets.read("credentials"), previousBytes.count <= 16 * 1024,
+              Self.sameCredentials(original, try JSONDecoder().decode(NativeCredentials.self, from: previousBytes)),
+              original.refresh_token.range(of: Self.managedRefreshTokenPattern, options: .regularExpression) != nil
+        else { throw NativeAPIError.sessionChanged }
+        let previousSession = try Self.managedSessionID(original)
+        let journal = try readManagedRefresh()
+        try assertManagedRefreshUsable(original)
+        guard journal.entries.count < 64 else { throw NativeAPIError.unavailable("managed_refresh_journal_full") }
+        let reservation = ManagedRefreshIntent(api: origin.absoluteString, account: original.account_id, method: original.auth_method,
+            session: previousSession, fingerprint: signer.sha256(Data(original.refresh_token.utf8)), operation: UUID().uuidString.lowercased())
+        let reserved = try JSONEncoder().encode(journal.entries + [reservation])
+        guard reserved.count <= 40 * 1024,
+              try secrets.compareAndSwap(Self.managedRefreshSlot, expected: journal.bytes, replacement: reserved)
+        else { throw NativeAPIError.sessionChanged }
+        managedRefreshRunning = true
+        defer { managedRefreshRunning = false }
+        do {
+            let result = try await json("/auth/session/refresh", method: "POST", body: .object([
+                "operation_key": .string(reservation.operation), "refresh_token": .string(original.refresh_token)
+            ]), scope: Scope(epoch: captured.epoch, account: nil, token: nil), preserveRefreshAuthority: true)
+            try check(captured)
+            let next = try NativeCredentials(result)
+            guard next.account_id == original.account_id, next.auth_method == original.auth_method,
+                  try Self.managedSessionID(next) != previousSession, next.refresh_token != original.refresh_token,
+                  next.refresh_token.range(of: Self.managedRefreshTokenPattern, options: .regularExpression) != nil
+            else { throw NativeAPIError.invalidResponse }
+            let nextBytes = try JSONEncoder().encode(next)
+            guard try secrets.compareAndSwap("credentials", expected: previousBytes, replacement: nextBytes)
+            else { throw NativeAPIError.sessionChanged }
+            epoch += 1; credentials = next; audienceProjection = nil; audienceProjectionEpoch = nil; retireMedia()
+            // Only discard an acknowledged marker after the successor is durable.
+            // A failed cleanup leaves a token-free predecessor marker, not a retry.
+            _ = try? secrets.compareAndSwap(Self.managedRefreshSlot, expected: reserved, replacement: journal.bytes)
+        } catch {
+            retireManagedRefresh(captured, previousBytes: previousBytes)
+            throw error
+        }
+    }
     func refresh() async throws {
+        if managedSessionRefresh { return try await refreshManagedSession() }
+        _ = try readManagedRefresh()  // An established v21 hold cannot downgrade.
+
         for _ in 0..<2 {
             let captured = try scope(anonymous: true, expired: true)
             guard let original = credentials else { throw NativeAPIError.authenticationRequired }
