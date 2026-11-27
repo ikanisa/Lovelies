@@ -21,7 +21,7 @@ evidence. The production entrypoint stays unchanged.
   tokens; retry does not rerun verification or mint another session.
 - The only registered read opened by this slice is the local `/me` check, with
   the exact bound registered session checked before and after the read.
-- Registered refresh/logout, expired provider custody, replacement and new-device
+- Registered logout, expired provider sessions, replacement and new-device
   recovery are not qualified. Do not retain or resend a token to make those
   cases appear successful.
 
@@ -66,5 +66,23 @@ before inference if the provider session is gone, cannot cover the lease or
 has uncertain prior rotation; there is no fallback to a different identity.
 An already-enrolled earlier-schema account without managed custody, a different
 device, and expired/revoked provider credentials remain closed paths. Recovery,
-provider refresh/rotation, custody rebinding after restore and real recognition
+provider-session recovery, custody rebinding after restore and real recognition
 and native-device acceptance remain separate release tasks.
+
+## Registered app refresh
+
+The combined test lane now rotates a registered session using its exact Lovelies
+refresh credential and operation key. It does not accept an account ID, device
+ID or a provider credential from the client. The existing current provider
+session may outlive its access token. Its own refresh port must return the same
+provider user and session, with a new access expiry capable of covering the
+successor app lease. Account, roles, consent, profile epoch and device revision
+are rechecked before dispatch and before local commit. The predecessor is
+retired, predecessor ciphertext removed, and successor binding and encrypted
+custody recorded together. A lost provider reply is independently fenced, even
+if the local dispatch reservation later disappears.
+
+This is not the existing native durable refresh-delivery protocol and does not
+yet qualify privacy-only refresh, registered logout, new-device recovery or
+expiry of the provider session itself. It does not make a provider refresh
+credential interchangeable with any Lovelies auth input.

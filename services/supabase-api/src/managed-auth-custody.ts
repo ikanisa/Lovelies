@@ -145,68 +145,10 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       }
       return db.read(async()=>prepareRow(await read(id),account));
     },
-    async prepareAnonymousRefresh(account:string,predecessor:string,attempt:string):Promise<string> {
-      db.requireTransactionBoundary();uuid(account);uuid(predecessor);uuid(attempt);
-      const marker=await digest(stable({protocol:'managed-auth-refresh-v1',account,predecessor,attempt}));
-      const selected=await db.transaction(async()=>{
-        const old=await currentPredecessor(account,predecessor);
-        const prior=await db.one<Row&{creation_marker:string}>('SELECT * FROM managed_auth_bindings WHERE predecessor_session_id=?',predecessor);
-        if(prior){
-          if(prior.account_id!==account||prior.creation_marker!==marker)return fail('managed_auth_refresh_already_reserved');
-          return {existing:prior};
-        }
-        const id=crypto.randomUUID(),{database_id,incarnation_id}=await databaseLineage(db),at=now();
-        await db.run(`INSERT INTO managed_auth_bindings(id,account_id,predecessor_session_id,incarnation_id,operation,state,
-          creation_marker,created_at,updated_at,retire_after) VALUES(?,?,?,?,'refresh','creating',?,?,?,?)`,
-          id,account,predecessor,incarnation_id,marker,at,at,at+60000);
-        return {id,database_id,incarnation_id,oldID:old.id};
-      });
-      if(selected.existing)return db.read(()=>prepareRow(selected.existing,account,'refresh'));
-      const {id,database_id,incarnation_id,oldID}=selected;
-      try{
-        await claimManagedRefresh(config.journal,{database_id,incarnation_id},account,predecessor,marker);
-        const old=await db.read(async()=>{
-          const current=await read(id),live=await databaseLineage(db),parent=await currentPredecessor(account,predecessor);
-          if(!current||current.state!=='creating'||current.retire_after<=now()||parent.id!==oldID||
-            live.database_id!==database_id||live.incarnation_id!==incarnation_id)return fail('managed_auth_preparation_unavailable');
-          return parent;
-        });
-        db.requireTransactionBoundary();
-        const tokens=validated(await provider.refresh((await openSeal(key,old)).refresh_token));
-        if(tokens.user_id!==old.auth_user_id||tokens.session_id!==old.auth_session_id)return fail('managed_auth_refresh_identity_changed');
-        const encrypted=await seal(key,{id,account_id:account,incarnation_id,auth_user_id:tokens.user_id,auth_session_id:tokens.session_id},tokens);
-        await db.transaction(async()=>{
-          const row=await read(id),parent=await currentPredecessor(account,predecessor),at=now();
-          if(!row||row.state!=='creating'||row.retire_after<=at||tokens.expires_at<=at||
-            row.incarnation_id!==await lineage(db)||parent.id!==oldID||parent.auth_user_id!==tokens.user_id||parent.auth_session_id!==tokens.session_id)
-            return fail('managed_auth_preparation_unavailable');
-          await db.run(`UPDATE managed_auth_bindings SET state='prepared',auth_user_id=?,auth_session_id=?,ciphertext=?,iv=?,
-            tokens_expires_at=?,updated_at=? WHERE id=? AND state='creating'`,tokens.user_id,tokens.session_id,encrypted.ciphertext,encrypted.iv,tokens.expires_at,at,id);
-        });
-      }catch{
-        await db.transaction(()=>db.run(`UPDATE managed_auth_bindings SET state='ambiguous',failure_code='managed_auth_result_unresolved',
-          updated_at=? WHERE id=? AND state='creating'`,now(),id));
-        return fail('managed_auth_result_unresolved');
-      }
-      return db.read(async()=>prepareRow(await read(id),account,'refresh'));
-    },
-    async bindAnonymousRefresh(binding:string,account:string,predecessor:string,successor:string):Promise<void> {
-      // Retiring a predecessor is an independent restrictive fact. Caller
-      // must provide a real restore operation envelope to the outer write.
-      db.beforeCommit(async()=>{await checkBound(account,successor,binding);});
-      if(predecessor===successor)return fail('managed_auth_local_binding_invalid');
-      const row=await read(binding);
-      if(!row||row.predecessor_session_id!==predecessor||await prepareRow(row,account,'refresh')!==binding)return fail();
-      const old=await currentPredecessor(account,predecessor),next=await activeLocal(account,successor);
-      if(!next||next.expires_at>(row.tokens_expires_at??0)||old.auth_user_id!==row.auth_user_id||old.auth_session_id!==row.auth_session_id)
-        return fail('managed_auth_local_binding_invalid');
-      const at=now();
-      await db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE id=? AND account_id=? AND revoked_at IS NULL AND refresh_consumed_at IS NULL',
-        at,at,predecessor,account);
-      await db.run("UPDATE managed_auth_bindings SET state='superseded',ciphertext=NULL,iv=NULL,updated_at=? WHERE id=? AND state='bound'",at,old.id);
-      await db.run("UPDATE managed_auth_bindings SET state='bound',local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND state='prepared'",
-        successor,next.refresh_expires_at,at,binding);
-    },
+    prepareAnonymousRefresh:(account:string,predecessor:string,attempt:string)=>prepareRefresh(account,predecessor,attempt,'anonymous'),
+    bindAnonymousRefresh:(binding:string,account:string,predecessor:string,successor:string)=>bindRefresh(binding,account,predecessor,successor,'anonymous'),
+    prepareRegisteredRefresh:(account:string,predecessor:string,attempt:string,authorize:()=>Promise<void>)=>prepareRefresh(account,predecessor,attempt,'registered_face',authorize),
+    bindRegisteredRefresh:(binding:string,account:string,predecessor:string,successor:string)=>bindRefresh(binding,account,predecessor,successor,'registered_face'),
     async bindAnonymousSession(binding:string,account:string,session:string):Promise<void> {
       // This throws outside a writable transaction, before touching the row.
       db.beforeCommit(async()=>{await checkBound(account,session,binding);});
@@ -305,7 +247,8 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       });
     },
     async assertManagedRegisteredSession(account:string,session:string):Promise<void>{
-      await db.read(()=>checkBound(account,session,undefined,'registered_face'));
+      const live=await db.read(async()=>{await checkBound(account,session,undefined,'registered_face');return databaseLineage(db);});
+      await assertNoManagedRefreshDispatch(config.journal,live,account,session);
     },
     async assertAnonymousSession(account:string,session:string):Promise<void> {
       const live=await db.read(async()=>{await checkBound(account,session);return databaseLineage(db);});
@@ -315,6 +258,72 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
     }
   });
 
+  type SessionMethod = 'anonymous'|'registered_face';
+  async function prepareRefresh(account:string,predecessor:string,attempt:string,method:SessionMethod,authorize?:()=>Promise<void>):Promise<string> {
+      db.requireTransactionBoundary();uuid(account);uuid(predecessor);uuid(attempt);
+      const marker=await digest(stable({protocol:'managed-auth-refresh-v1',account,predecessor,attempt}));
+      const selected=await db.transaction(async()=>{
+        await authorize?.();
+        const old=await currentPredecessor(account,predecessor,method);
+        const prior=await db.one<Row&{creation_marker:string}>('SELECT * FROM managed_auth_bindings WHERE predecessor_session_id=?',predecessor);
+        if(prior){
+          if(prior.account_id!==account||prior.creation_marker!==marker)return fail('managed_auth_refresh_already_reserved');
+          return {existing:prior};
+        }
+        const id=crypto.randomUUID(),{database_id,incarnation_id}=await databaseLineage(db),at=now();
+        await db.run(`INSERT INTO managed_auth_bindings(id,account_id,predecessor_session_id,incarnation_id,operation,state,
+          creation_marker,created_at,updated_at,retire_after) VALUES(?,?,?,?,'refresh','creating',?,?,?,?)`,
+          id,account,predecessor,incarnation_id,marker,at,at,at+60000);
+        return {id,database_id,incarnation_id,oldID:old.id};
+      });
+      if(selected.existing)return db.read(()=>prepareRow(selected.existing,account,'refresh'));
+      const {id,database_id,incarnation_id,oldID}=selected;
+      try{
+        await claimManagedRefresh(config.journal,{database_id,incarnation_id},account,predecessor,marker);
+        const old=await db.read(async()=>{
+          await authorize?.();
+          const current=await read(id),live=await databaseLineage(db),parent=await currentPredecessor(account,predecessor,method);
+          if(!current||current.state!=='creating'||current.retire_after<=now()||parent.id!==oldID||
+            live.database_id!==database_id||live.incarnation_id!==incarnation_id)return fail('managed_auth_preparation_unavailable');
+          return parent;
+        });
+        db.requireTransactionBoundary();
+        const tokens=validated(await provider.refresh((await openSeal(key,old)).refresh_token));
+        if(tokens.user_id!==old.auth_user_id||tokens.session_id!==old.auth_session_id)return fail('managed_auth_refresh_identity_changed');
+        const encrypted=await seal(key,{id,account_id:account,incarnation_id,auth_user_id:tokens.user_id,auth_session_id:tokens.session_id},tokens);
+        await db.transaction(async()=>{
+          await authorize?.();
+          const row=await read(id),parent=await currentPredecessor(account,predecessor,method),at=now();
+          if(!row||row.state!=='creating'||row.retire_after<=at||tokens.expires_at<=at||
+            row.incarnation_id!==await lineage(db)||parent.id!==oldID||parent.auth_user_id!==tokens.user_id||parent.auth_session_id!==tokens.session_id)
+            return fail('managed_auth_preparation_unavailable');
+          await db.run(`UPDATE managed_auth_bindings SET state='prepared',auth_user_id=?,auth_session_id=?,ciphertext=?,iv=?,
+            tokens_expires_at=?,updated_at=? WHERE id=? AND state='creating'`,tokens.user_id,tokens.session_id,encrypted.ciphertext,encrypted.iv,tokens.expires_at,at,id);
+        });
+      }catch{
+        await db.transaction(()=>db.run(`UPDATE managed_auth_bindings SET state='ambiguous',failure_code='managed_auth_result_unresolved',
+          updated_at=? WHERE id=? AND state='creating'`,now(),id));
+        return fail('managed_auth_result_unresolved');
+      }
+      return db.read(async()=>prepareRow(await read(id),account,'refresh'));
+    }
+  async function bindRefresh(binding:string,account:string,predecessor:string,successor:string,method:SessionMethod):Promise<void> {
+      // Retiring a predecessor is an independent restrictive fact. Caller
+      // must provide a real restore operation envelope to the outer write.
+      db.beforeCommit(async()=>{await checkBound(account,successor,binding,method);});
+      if(predecessor===successor)return fail('managed_auth_local_binding_invalid');
+      const row=await read(binding);
+      if(!row||row.predecessor_session_id!==predecessor||await prepareRow(row,account,'refresh')!==binding)return fail();
+      const old=await currentPredecessor(account,predecessor,method),next=await activeLocal(account,successor,false,method);
+      if(!next||next.expires_at>(row.tokens_expires_at??0)||old.auth_user_id!==row.auth_user_id||old.auth_session_id!==row.auth_session_id)
+        return fail('managed_auth_local_binding_invalid');
+      const at=now();
+      await db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE id=? AND account_id=? AND revoked_at IS NULL AND refresh_consumed_at IS NULL',
+        at,at,predecessor,account);
+      await db.run("UPDATE managed_auth_bindings SET state='superseded',ciphertext=NULL,iv=NULL,updated_at=? WHERE id=? AND state='bound'",at,old.id);
+      await db.run("UPDATE managed_auth_bindings SET state='bound',local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND state='prepared'",
+        successor,next.refresh_expires_at,at,binding);
+    }
   async function returningBinding(account:string,device:string):Promise<Row>{
     uuid(account);uuid(device);
     const rows=await db.all<Row>(`SELECT b.* FROM managed_auth_bindings b JOIN sessions s ON s.id=b.local_session_id
@@ -353,9 +362,9 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       WHERE s.id=? AND s.account_id=? AND s.revoked_at IS NULL AND s.refresh_consumed_at IS NULL AND s.${forRefresh?'refresh_expires_at':'expires_at'}>?
       AND s.auth_method=? AND a.identity_state=s.auth_method AND a.auth_epoch=s.auth_epoch AND a.disabled_at IS NULL`,session,account,now(),method);
   }
-  async function currentPredecessor(account:string,session:string):Promise<Row> {
+  async function currentPredecessor(account:string,session:string,method:SessionMethod='anonymous'):Promise<Row> {
     const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",session,account);
-    if(!row||!await activeLocal(account,session,true)||row.incarnation_id!==await lineage(db)||!await present(db,row,now()))return fail('managed_auth_predecessor_unavailable');
+    if(!row||!await activeLocal(account,session,true,method)||row.incarnation_id!==await lineage(db)||!await present(db,row,now()))return fail('managed_auth_predecessor_unavailable');
     await openSeal(key,row);
     return row;
   }

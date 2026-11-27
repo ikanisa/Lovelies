@@ -18,7 +18,7 @@ import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv 
 import { databaseReadiness } from './schema-readiness.ts';
 import { isCombinedFaceCaptureRoute,qualifyFaceCapture } from './combined-face-qualification.ts';
 import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
-import { qualifyAnonymousLogout,qualifyAnonymousRefresh,qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
+import { qualifyAnonymousLogout,qualifyManagedRefresh,qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
@@ -135,7 +135,7 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
           if(candidate&&qualifySignup){
             response=await qualifyAnonymousSignup(request,ctx,candidate);
           }else if(candidate&&qualifyRefresh){
-            response=await qualifyAnonymousRefresh(request,ctx,candidate);
+            response=await qualifyManagedRefresh(request,ctx,candidate);
           }else if(candidate&&qualifyLogout){
             response=await qualifyAnonymousLogout(request,ctx,candidate);
           }else if(candidate&&qualifyCapture){

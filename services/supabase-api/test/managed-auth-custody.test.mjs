@@ -11,7 +11,7 @@ import { restoreOperationID } from '../src/restore-transaction.ts';
 import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
 import { captureProofs, enroll, faceVerifierFixture, sign, encode } from './runtime-harness.mjs';
 
-async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,beforeBridge}={}){
+async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,refreshValidityMs,beforeBridge}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
   const now=Date.now(),clock={at:now};let calls=0,refreshCalls=0;
   if(beforeBridge)await beforeBridge(f);
@@ -37,7 +37,8 @@ async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,be
       assert.equal(previous,tokens.refresh_token);
       if(refreshMode==='timeout')throw new Error('synthetic rotation reply lost');
       return {...tokens,session_id:refreshMode==='wrong-session'?randomUUID():tokens.session_id,
-        user_id:refreshMode==='wrong-user'?randomUUID():tokens.user_id,refresh_token:'synthetic-refresh-after-rotation'};
+        user_id:refreshMode==='wrong-user'?randomUUID():tokens.user_id,refresh_token:'synthetic-refresh-after-rotation',
+        expires_at:refreshValidityMs===undefined?tokens.expires_at:clock.at+refreshValidityMs};
     }
   }};
   const custody=await createSyntheticManagedAuthCustody(config);
@@ -675,4 +676,50 @@ test('same-device returning expires closed when provider custody has ended',asyn
   assert.equal(flow.calls(),1,'do not send a capture to inference without current custody');
   assert.equal((await f.bindings())[0].local_session_id,binding.local_session_id);
   await flow.local.json('/me',{token:registered.access_token},401);
+});
+
+
+test('v21 registered refresh extends provider custody after expiry without changing device, profile or account',async t=>{
+  const f=await setup(t,{validityMs:3600000,refreshValidityMs:3600000}),flow=await managedEnrollment(f);
+  const original=await flow.finish(200),[previous]=await f.bindings(),http=signupHTTP(f);
+  const [before]=await privateRows(f.h,"SELECT * FROM lovelies_private.sessions WHERE auth_method='registered_face'");
+  f.clock.at=f.tokens.expires_at+1000;
+  const response=await http.rotate({refresh_token:original.refresh_token,operation_key:randomUUID()});
+  assert.equal(response.status,200);
+  const rotated=await response.json(),bindings=await f.bindings();
+  assert.equal(rotated.account_id,original.account_id);assert.equal(rotated.auth_method,'registered_face');
+  assert(!JSON.stringify(rotated).includes(f.tokens.refresh_token));
+  const after=(await privateRows(f.h,"SELECT * FROM lovelies_private.sessions WHERE auth_method='registered_face'")).find(x=>x.revoked_at===null);
+  for(const field of ['account_id','auth_epoch','device_id','device_revision','face_profile_revision','face_profile_epoch','face_consent_id'])
+    assert.equal(after[field],before[field],field);
+  const active=bindings.find(x=>x.state==='bound'),old=bindings.find(x=>x.id===previous.id);
+  assert.equal(active.auth_user_id,previous.auth_user_id);assert.equal(active.auth_session_id,previous.auth_session_id);
+  assert.equal(active.local_session_id,after.id);assert.equal(old.ciphertext,null);
+  assert.equal((await http.read(rotated.access_token)).status,200);
+  assert.equal((await http.rotate({refresh_token:original.refresh_token,operation_key:randomUUID()})).status,401);
+  assert.equal(f.refreshCalls(),1);assert.equal(f.calls(),1);
+});
+
+test('revoked consent prevents registered provider refresh before any dispatch',async t=>{
+  const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
+  const original=await flow.finish(200),http=signupHTTP(f);
+  await f.db.run('UPDATE consents SET revoked_at=? WHERE id=(SELECT auth_consent_id FROM face_profiles WHERE account_id=?)',f.clock.at,original.account_id);
+  assert.equal((await http.rotate({refresh_token:original.refresh_token,operation_key:randomUUID()})).status,401);
+  assert.equal(f.refreshCalls(),0);
+});
+
+test('registered refresh uncertainty fences the predecessor even if its local dispatch reservation is lost',async t=>{
+  const f=await setup(t,{validityMs:3600000,refreshMode:'timeout'}),flow=await managedEnrollment(f);
+  const original=await flow.finish(200),[previous]=await f.bindings(),http=signupHTTP(f);
+  const body={refresh_token:original.refresh_token,operation_key:randomUUID()};
+  for(const attempt of [body,{...body,operation_key:randomUUID()}]){
+    const result=await http.rotate(attempt);
+    assert.equal(result.status,503);assert.equal((await result.json()).access_token,undefined);
+    if(attempt===body){
+      await f.db.run('DELETE FROM managed_auth_bindings WHERE predecessor_session_id=?',previous.local_session_id);
+      assert.equal((await http.read(original.access_token)).status,503);
+    }
+  }
+  assert.equal((await http.read(original.access_token)).status,503);
+  assert.equal(f.refreshCalls(),1);
 });
