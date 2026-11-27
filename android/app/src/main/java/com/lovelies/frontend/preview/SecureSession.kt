@@ -28,6 +28,39 @@ class SessionFence {
 
 /** No exported private key, plaintext tokens, backup or shared external storage. */
 class SecureSession(context: Context,endpoint: String) {
+    private companion object { val signupLock=Any() }
+    private val signupAlias="lovelies.signup.aes.v1"
+    // One installation slot, no backup. Bind the file to the exact API URL so
+    // changing endpoints cannot turn an unresolved signup into a fresh one.
+    private val signupFile=SessionAtomicStorage(PlatformSessionAtomicFile(File(context.noBackupFilesDir,"lovelies-managed-signup-v1.bin")))
+    private val signupAad="${context.packageName}:$endpoint:managed-signup-v1".toByteArray(Charsets.UTF_8)
+    internal fun managedSignupKey(enabled: Boolean): String?=synchronized(signupLock) {
+        try {
+            val saved=signupFile.read()
+            if(saved!=null) {
+                try {
+                    if(!enabled || saved.size!=65 || saved[0].toInt()!=1)throw LiveFailure("managed_signup_requires_reconciliation")
+                    val cipher=Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE,secret(create=false,keyAlias=signupAlias),GCMParameterSpec(128,saved.copyOfRange(1,13)))
+                    cipher.updateAAD(signupAad)
+                    val raw=cipher.doFinal(saved.copyOfRange(13,saved.size))
+                    try { return@synchronized raw.toString(Charsets.UTF_8) } finally { raw.fill(0) }
+                } finally { saved.fill(0) }
+            }
+            if(store.containsAlias(signupAlias))throw LiveFailure("managed_signup_requires_reconciliation")
+            if(!enabled)return@synchronized null
+            val key=java.util.UUID.randomUUID().toString()
+            val raw=key.toByteArray(Charsets.UTF_8)
+            try {
+                val cipher=Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE,secret(keyAlias=signupAlias));cipher.updateAAD(signupAad)
+                val sealed=byteArrayOf(1)+cipher.iv+cipher.doFinal(raw)
+                try { signupFile.write(sealed) } finally { sealed.fill(0) }
+            } finally { raw.fill(0) }
+            key
+        } catch (_: Exception) { throw LiveFailure("managed_signup_requires_reconciliation",503,true) }
+    }
+
     private val store=KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val alias="lovelies.session.aes.v2"
     private val file=SessionAtomicStorage(PlatformSessionAtomicFile(File(context.noBackupFilesDir,"lovelies-session-v2-${NativeProtocol.sha256(endpoint.toByteArray()).take(16)}.bin")))
@@ -96,11 +129,11 @@ class SecureSession(context: Context,endpoint: String) {
     fun hasUnreferencedEnrollmentKeys(known: Set<String>)=store.aliases().asSequence().any {
         it.startsWith("lovelies.device.") && it.contains(".$deviceScope.") && it !in known
     }
-    private fun secret(create: Boolean=true): SecretKey {
-        (store.getKey(alias,null) as? SecretKey)?.let { return it }
+    private fun secret(create: Boolean=true,keyAlias: String=alias): SecretKey {
+        (store.getKey(keyAlias,null) as? SecretKey)?.let { return it }
         if(!create)throw LiveFailure("secure_storage_reset")
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(alias,KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            init(KeyGenParameterSpec.Builder(keyAlias,KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256).setRandomizedEncryptionRequired(true).build())
         }.generateKey()

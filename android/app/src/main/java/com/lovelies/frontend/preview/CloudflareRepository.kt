@@ -188,9 +188,10 @@ class CloudflareTransport(private val endpoint: String,private val fence: Sessio
     }
 }
 
-class CloudflareRepository private constructor(private val suppliedContext: Context?,endpoint: String,private val boundary: RepositoryBoundary?) {
-    constructor(context: Context,endpoint: String=BuildConfig.API_BASE_URL):this(context,endpoint,null)
-    internal constructor(endpoint: String,boundary: RepositoryBoundary):this(null,endpoint,boundary)
+class CloudflareRepository private constructor(private val suppliedContext: Context?,endpoint: String,private val boundary: RepositoryBoundary?,private val managedAnonymousSignup: Boolean) {
+    constructor(context: Context,endpoint: String=BuildConfig.API_BASE_URL):this(context,endpoint,null,false)
+    internal constructor(context: Context,endpoint: String,managedAnonymousSignup: Boolean):this(context,endpoint,null,managedAnonymousSignup)
+    internal constructor(endpoint: String,boundary: RepositoryBoundary,managedAnonymousSignup: Boolean=false):this(null,endpoint,boundary,managedAnonymousSignup)
     private val context: Context get()=suppliedContext ?: throw LiveFailure("android_context_unavailable")
     val baseUrl=if(endpoint.isBlank())"" else NativeProtocol.baseUrl(endpoint,BuildConfig.DEBUG)
     val fence=SessionFence()
@@ -415,6 +416,24 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         return credentials.method=="registered_face" && identity["account"]==account && identity["device"]==device
             && BackgroundTransfers.permitted(held["background_upload"],account,device,batch)
     }
+    private fun bootstrapAnonymous(scope: SessionScope) {
+        val body=synchronized(fence) {
+            fence.assert(scope)
+            if(scope.accountId!=null || credentials!=null || storageBlocked)throw LiveFailure("anonymous_signup_scope_changed")
+            val key=vault.managedSignupKey(managedAnonymousSignup)
+            if(managedAnonymousSignup) {
+                if(key==null || !Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").matches(key))
+                    throw LiveFailure("managed_signup_requires_reconciliation")
+                mapOf("operation_key" to key)
+            } else {
+                if(key!=null)throw LiveFailure("managed_signup_requires_reconciliation")
+                emptyMap()
+            }
+        }
+        val value=json("/auth/anonymous",scope,null,"POST",body)
+        if(managedAnonymousSignup && value["auth_method"]!="anonymous")throw LiveFailure("credentials_invalid")
+        install(value,expectedScope=scope)
+    }
     suspend fun bootstrap(): WireObject = withContext(Dispatchers.IO) { mutex.withLock {
         val restoreScope=currentScope()
         synchronized(fence) {
@@ -475,7 +494,7 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         }
         if(faceLifecycle!=null || identity!=null)return@withLock emptyMap()
         if(hasPendingRefresh())throw LiveFailure("refresh_delivery_requires_status")
-        val scope=currentScope();install(json("/auth/anonymous",scope,null,"POST",emptyMap()),expectedScope=scope)
+        bootstrapAnonymous(currentScope())
         json("/me")
     } }
     private fun publishGuestStorage(candidate: WireObject,record: GuestDeletionRecord?,afterDurableWrite: ()->Unit = {}) {
@@ -1157,7 +1176,7 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         }
         if(credentials==null) {
             if(vault.hasEnrollmentKeys())throw LiveFailure("enrollment_storage_unavailable")
-            val before=currentScope();install(json("/auth/anonymous",before,null,"POST",emptyMap()),expectedScope=before)
+            bootstrapAnonymous(currentScope())
         }
         ensureFresh();val actor=credentials ?: throw LiveFailure("authentication_required")
         if(actor.method!="anonymous")throw LiveFailure("enrollment_scope_changed")

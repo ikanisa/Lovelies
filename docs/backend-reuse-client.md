@@ -173,3 +173,20 @@ does not recover credentials, and an unresolved operation requires a separate
 account-safe recovery process, not a new signup key. The qualification test
 uses a retained fixture journal to simulate client restart; the SDK does not
 supply storage for deployed browser/mobile hosts.
+
+The native qualification paths use an installation-local, non-backed-up
+journal: iOS stores the exact endpoint and UUID in a ThisDeviceOnly Keychain
+item with a same-process compare-and-swap; Android stores the UUID in a
+separate AES-GCM Android Keystore/AtomicFile slot, with the exact endpoint
+authenticated as associated data. A retained intent is not cleared by session
+logout. Unavailable, corrupt, or wrong-endpoint storage blocks new signup
+instead of silently issuing a different key. Android's startup and enrollment
+fallback share this path. Neither shipping configuration opts into the v21
+wire; actual platform storage and hosted provider behavior still require
+device and server qualification. No authentication mode or authority changes
+merely because the request identity was made durable.
+
+A replacement anonymous account after an acknowledged account deletion is
+not qualified by this work: clearing local credentials or app state is not
+authorization to discard a retained signup intent. A future recovery path
+must explicitly resolve the previous account and attempt before a new one.
