@@ -44,6 +44,8 @@ private actor ConnectionFixture: NativeTransport {
     private var unavailable = false
     private var invalidatedAnonymous = false
     private var lostCompletion = false
+    private var loseManagedSignup = false
+    private(set) var signupKeys: [String] = []
     private var keyHistory: [String] = []
     private var snapshotAttempts = 0
     private var failSnapshot = false
@@ -58,6 +60,7 @@ private actor ConnectionFixture: NativeTransport {
     func useWrongAccount() { completionAccount = Self.other }
     func disableVerifier() { unavailable = true }
     func loseNextCompletion() { lostCompletion = true }
+    func loseNextManagedSignup() { loseManagedSignup = true }
     func delayProfile(_ gate: ReadGate) { profileGate = gate }
     func denyNextProtectedRead() { denial = true }
     func failNextSnapshot() { failSnapshot = true }
@@ -101,7 +104,16 @@ private actor ConnectionFixture: NativeTransport {
                   let claims = try? WireValue.decoded(payload), let account = claims["sub"].string,
                   [Self.account].contains(account) else { return try problem(401, "session_invalid") }
             return try reply(declaredAdultAudience(account: account))
-        case "/auth/anonymous": return try reply(credential("anonymous"), status: 201)
+        case "/auth/anonymous":
+            guard request.value(forHTTPHeaderField: "Authorization") == nil else { throw NativeAPIError.invalidResponse }
+            if let key = body["operation_key"].string {
+                guard body.object?.count == 1 else { throw NativeAPIError.invalidResponse }
+                let seen = signupKeys.contains(key)
+                signupKeys.append(key)
+                if loseManagedSignup { loseManagedSignup = false; throw URLError(.timedOut) }
+                if seen { return try problem(503, "managed_auth_signup_outcome_unresolved") }
+            }
+            return try reply(credential("anonymous"), status: 201)
         case "/me":
             let token = request.value(forHTTPHeaderField: "Authorization")?.split(separator: " ").last.map(String.init)
             let method = token?.split(separator: ".").dropFirst().first.flatMap { Data(base64URL: String($0)) }.flatMap { try? WireValue.decoded($0) }?["auth_method"].string
@@ -199,7 +211,34 @@ private actor ConnectionFixture: NativeTransport {
         let values = make(); _ = try await values.0.bootstrap(); let captured = try await captures(values.0, signer: values.3)
         _ = try await values.0.completeFace(captured.0, captures: captured.1); return values
     }
+    private static func checkManagedSignup() async throws {
+        let signer = SoftwareSigner(), secrets = MemorySecrets(), fixture = ConnectionFixture(signer: signer)
+        let origin = URL(string: "https://fixture.invalid/functions/v1/lovelies-api")!
+        let slot = "managed-anonymous-signup-v1"
+        // The fixture transport uses only the path portion; keep its API origin
+        // at the root here and exercise an endpoint change separately.
+        let root = URL(string: "https://fixture.invalid")!
+        func client(_ url: URL = URL(string: "https://fixture.invalid")!, managed: Bool = true) -> BackendRepository {
+            BackendRepository(origin: url, transport: fixture, secrets: secrets, signer: signer, managedAnonymousSignup: managed)
+        }
+        await fixture.loseNextManagedSignup()
+        let original = client(root)
+        try await rejects("lost managed signup leaves protected intent without credentials") { _ = try await original.bootstrap() }
+        let prior = try secrets.read(slot), credential = try secrets.read("credentials")
+        let firstKeys = await fixture.signupKeys
+        try assert(prior != nil && credential == nil && firstKeys.count == 1, "signup key persisted before unmanaged transport outcome")
+        await original.clearSession()
+        let restarted = client(root)
+        try await rejects("restart cannot recover credentials by retrying managed signup") { _ = try await restarted.bootstrap() }
+        let keys = await fixture.signupKeys, after = try secrets.read(slot)
+        try assert(keys == [firstKeys[0], firstKeys[0]] && prior == after, "restart reuses exact key")
+        try await rejects("different API URL cannot substitute a signup intent") { _ = try await client(origin).bootstrap() }
+        try await rejects("legacy configuration must not abandon identified signup") { _ = try await client(root, managed: false).bootstrap() }
+        let fencedKeys = await fixture.signupKeys
+        try assert(fencedKeys == keys, "wrong-origin and legacy downgrade dispatch nothing")
+    }
     static func main() async throws {
+        try await checkManagedSignup()
         let (repository, fixture, secrets, signer) = make()
         let initial = try await repository.bootstrap()
         try assert(initial?.accountID == ConnectionFixture.account && initial?.authenticated == false, "automatic anonymous bootstrap")

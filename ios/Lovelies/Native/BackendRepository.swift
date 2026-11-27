@@ -233,10 +233,18 @@ actor BackendRepository {
     private var media = NativePrivateMediaCache()
     private var mediaExpiryTask: Task<Void, Never>?
     private let privateMediaClock: NativePrivateMediaClock
-    init(origin: URL, transport: any NativeTransport = NativeURLTransport(), secrets: any NativeSecretStore = KeychainSecretStore(), signer: any NativeDeviceSigner = KeychainDeviceSigner(), uploadFiles: NativeUploadPrivateFiles = NativeUploadPrivateFiles(), uploadTransport: (any NativeUploadFileTransport)? = nil, privateMediaClock: NativePrivateMediaClock = .live) {
+    private let managedAnonymousSignup: Bool
+    private var managedBootstrapRunning = false
+    private static let managedSignupSlot = "managed-anonymous-signup-v1"
+    private struct ManagedSignupIntent: Codable {
+        let api: String
+        let key: String
+    }
+    init(origin: URL, transport: any NativeTransport = NativeURLTransport(), secrets: any NativeSecretStore = KeychainSecretStore(), signer: any NativeDeviceSigner = KeychainDeviceSigner(), uploadFiles: NativeUploadPrivateFiles = NativeUploadPrivateFiles(), uploadTransport: (any NativeUploadFileTransport)? = nil, privateMediaClock: NativePrivateMediaClock = .live, managedAnonymousSignup: Bool = false) {
         self.origin = origin; self.transport = transport; self.secrets = secrets; self.signer = signer; self.uploadFiles = uploadFiles
         self.uploadTransport = uploadTransport ?? NativeFileURLUploadTransport.shared
         self.privateMediaClock = privateMediaClock
+        self.managedAnonymousSignup = managedAnonymousSignup
     }
     /// Reads existing vault slots only. No key or network work precedes the
     /// system's authorization of this exact interactive signing operation.
@@ -645,7 +653,35 @@ actor BackendRepository {
     private func json(_ path: String, method: String = "GET", body: WireValue? = nil, scope: Scope? = nil, preserveRefreshAuthority: Bool = false) async throws -> WireValue {
         try WireValue.decoded(await request(path, method: method, body: body, scope: scope, preserveRefreshAuthority: preserveRefreshAuthority).data)
     }
+    private func anonymousSignupBody() throws -> WireValue {
+        let slot = Self.managedSignupSlot
+        let current = try secrets.read(slot)
+        if !managedAnonymousSignup {
+            guard current == nil else { throw NativeAPIError.unavailable("managed_signup_requires_reconciliation") }
+            return .object([:])
+        }
+        let api = origin.absoluteString
+        var saved = current
+        if saved == nil {
+            let intent = ManagedSignupIntent(api: api, key: UUID().uuidString.lowercased())
+            let proposed = try JSONEncoder().encode(intent)
+            if try secrets.compareAndSwap(slot, expected: nil, replacement: proposed) { saved = proposed }
+            else { saved = try secrets.read(slot) }
+        }
+        guard let saved, saved.count <= 2048,
+              let intent = try? JSONDecoder().decode(ManagedSignupIntent.self, from: saved),
+              intent.api == api,
+              intent.key.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#, options: .regularExpression) != nil,
+              intent.key.utf8.count == 36 else { throw NativeAPIError.unavailable("managed_signup_requires_reconciliation") }
+        return .object(["operation_key": .string(intent.key)])
+    }
     func bootstrap() async throws -> NativeSessionSummary? {
+        if managedAnonymousSignup {
+            guard !managedBootstrapRunning else { throw NativeAPIError.unavailable("anonymous_signup_in_progress") }
+            managedBootstrapRunning = true
+        }
+        defer { managedBootstrapRunning = false }
+
         try adoptLegacyDownloads()
         retireDownloadStaging(expiredOnly: true)
         try restoreUploadBatches()
@@ -731,7 +767,7 @@ actor BackendRepository {
         if !recoveryArchives.isEmpty || !lifecycleArchives.isEmpty { return nil } // Retired attempts are known holds, never a reason to bootstrap another account.
         guard try !signer.hasRetainedKey() else { throw NativeAPIError.unsupported(String(localized: "This device has a retained face-verification key but its recovery record is unavailable. A replacement account cannot be created automatically.")) }
         let captured = Scope(epoch: epoch, account: nil, token: nil)
-        let result = try await json("/auth/anonymous", method: "POST", body: .object([:]), scope: captured)
+        let result = try await json("/auth/anonymous", method: "POST", body: anonymousSignupBody(), scope: captured)
         try check(captured); try adopt(result, method: "anonymous"); return summary()
     }
     func current() async throws -> WireValue {
