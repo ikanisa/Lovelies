@@ -6,6 +6,10 @@ import android.content.Context
 internal interface RepositoryVault {
     fun load(): WireObject
     fun managedSignupKey(enabled: Boolean): String?=if(enabled)throw LiveFailure("managed_signup_requires_reconciliation") else null
+    fun managedRefresh(enabled: Boolean): List<ManagedSessionRefresh> =
+        if(enabled)throw LiveFailure("managed_refresh_storage_unavailable") else emptyList()
+    fun changeManagedRefresh(expected: List<ManagedSessionRefresh>,next: List<ManagedSessionRefresh>): Boolean =
+        throw LiveFailure("managed_refresh_storage_unavailable")
     fun save(value: WireObject)
     fun createDevice(alias: String): WireObject=throw LiveFailure("device_key_unavailable")
     fun deleteDevice(alias: String?) {}
@@ -28,6 +32,9 @@ internal class AndroidRepositoryVault(context: Context,endpoint: String): Reposi
     override fun load()=delegate.load()
     override fun save(value: WireObject)=delegate.save(value)
     override fun managedSignupKey(enabled: Boolean)=delegate.managedSignupKey(enabled)
+    override fun managedRefresh(enabled: Boolean)=delegate.managedRefresh(enabled)
+    override fun changeManagedRefresh(expected: List<ManagedSessionRefresh>,next: List<ManagedSessionRefresh>)=
+        delegate.changeManagedRefresh(expected,next)
     override fun createDevice(alias: String)=delegate.createDevice(alias)
     override fun deleteDevice(alias: String?)=delegate.deleteDevice(alias)
     override fun enrollmentAlias(account: String)=delegate.enrollmentAlias(account)

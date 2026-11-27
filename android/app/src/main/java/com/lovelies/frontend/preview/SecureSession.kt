@@ -28,7 +28,7 @@ class SessionFence {
 
 /** No exported private key, plaintext tokens, backup or shared external storage. */
 class SecureSession(context: Context,endpoint: String) {
-    private companion object { val signupLock=Any() }
+    private companion object { val signupLock=Any();val managedRefreshLock=Any() }
     private val signupAlias="lovelies.signup.aes.v1"
     // One installation slot, no backup. Bind the file to the exact API URL so
     // changing endpoints cannot turn an unresolved signup into a fresh one.
@@ -60,6 +60,45 @@ class SecureSession(context: Context,endpoint: String) {
             key
         } catch (_: Exception) { throw LiveFailure("managed_signup_requires_reconciliation",503,true) }
     }
+
+    // An independent installation slot survives credential clear/logout.
+    private val managedRefreshEndpoint=endpoint
+    private val managedRefreshAlias="lovelies.managed.refresh.aes.v21"
+    private val managedRefreshFile=SessionAtomicStorage(PlatformSessionAtomicFile(File(context.noBackupFilesDir,"lovelies-managed-refresh-v21.bin")))
+    private val managedRefreshAad="${context.packageName}:$endpoint:managed-refresh-v21".toByteArray(Charsets.UTF_8)
+    internal fun managedRefresh(enabled: Boolean): List<ManagedSessionRefresh> = synchronized(managedRefreshLock) {
+        try {
+            val raw=managedRefreshFile.read()
+            if(raw==null) {
+                if(store.containsAlias(managedRefreshAlias))throw LiveFailure("managed_refresh_requires_reconciliation")
+                return@synchronized emptyList()
+            }
+            try {
+                if(!enabled || raw.size !in 31..40960 || raw[0].toInt()!=1)throw LiveFailure("managed_refresh_requires_reconciliation")
+                val cipher=Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE,secret(false,managedRefreshAlias),GCMParameterSpec(128,raw.copyOfRange(1,13)))
+                cipher.updateAAD(managedRefreshAad)
+                val plain=cipher.doFinal(raw.copyOfRange(13,raw.size))
+                try { ManagedSessionRefresh.restore(jsonMap(JSONObject(plain.toString(Charsets.UTF_8))),managedRefreshEndpoint) }
+                finally { plain.fill(0) }
+            } finally { raw.fill(0) }
+        } catch(_: Exception) { throw LiveFailure("managed_refresh_requires_reconciliation") }
+    }
+    internal fun changeManagedRefresh(expected: List<ManagedSessionRefresh>,next: List<ManagedSessionRefresh>): Boolean =
+        synchronized(managedRefreshLock) {
+            if(managedRefresh(true)!=expected)return@synchronized false
+            val wire=mapOf("entries" to next.map(ManagedSessionRefresh::wire))
+            if(ManagedSessionRefresh.restore(wire,managedRefreshEndpoint)!=next)throw LiveFailure("managed_refresh_requires_reconciliation")
+            val plain=NativeProtocol.canonical(wire).toByteArray(Charsets.UTF_8)
+            try {
+                if(plain.size>40000)throw LiveFailure("managed_refresh_journal_full")
+                val cipher=Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE,secret(keyAlias=managedRefreshAlias));cipher.updateAAD(managedRefreshAad)
+                val sealed=byteArrayOf(1)+cipher.iv+cipher.doFinal(plain)
+                try { managedRefreshFile.write(sealed) } finally { sealed.fill(0) }
+                true
+            } finally { plain.fill(0) }
+        }
 
     private val store=KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val alias="lovelies.session.aes.v2"

@@ -128,6 +128,8 @@ dependencies {
     implementation("com.android.billingclient:billing:9.1.0")
     implementation("com.google.firebase:firebase-messaging:25.0.1")
     testImplementation("junit:junit:4.13.2")
+    // Host tests parse real synthetic claims instead of Android JSON stubs.
+    testImplementation("org.json:json:20260814")
     // An explicit existing runtime can replace Android's throwing JVM JSON
     // stubs for the optional HTTP lane; no production dependency changes.
     providers.gradleProperty("loveliesDownloadHttpJsonRuntime").orNull?.let { path ->

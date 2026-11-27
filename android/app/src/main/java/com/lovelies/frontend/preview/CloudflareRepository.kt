@@ -188,10 +188,10 @@ class CloudflareTransport(private val endpoint: String,private val fence: Sessio
     }
 }
 
-class CloudflareRepository private constructor(private val suppliedContext: Context?,endpoint: String,private val boundary: RepositoryBoundary?,private val managedAnonymousSignup: Boolean) {
-    constructor(context: Context,endpoint: String=BuildConfig.API_BASE_URL):this(context,endpoint,null,false)
-    internal constructor(context: Context,endpoint: String,managedAnonymousSignup: Boolean):this(context,endpoint,null,managedAnonymousSignup)
-    internal constructor(endpoint: String,boundary: RepositoryBoundary,managedAnonymousSignup: Boolean=false):this(null,endpoint,boundary,managedAnonymousSignup)
+class CloudflareRepository private constructor(private val suppliedContext: Context?,endpoint: String,private val boundary: RepositoryBoundary?,private val managedAnonymousSignup: Boolean,private val managedSessionRefresh: Boolean) {
+    constructor(context: Context,endpoint: String=BuildConfig.API_BASE_URL):this(context,endpoint,null,false,false)
+    internal constructor(context: Context,endpoint: String,managedAnonymousSignup: Boolean,managedSessionRefresh: Boolean=false):this(context,endpoint,null,managedAnonymousSignup,managedSessionRefresh)
+    internal constructor(endpoint: String,boundary: RepositoryBoundary,managedAnonymousSignup: Boolean=false,managedSessionRefresh: Boolean=false):this(null,endpoint,boundary,managedAnonymousSignup,managedSessionRefresh)
     private val context: Context get()=suppliedContext ?: throw LiveFailure("android_context_unavailable")
     val baseUrl=if(endpoint.isBlank())"" else NativeProtocol.baseUrl(endpoint,BuildConfig.DEBUG)
     val fence=SessionFence()
@@ -315,8 +315,67 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         }
         return candidate
     }
+    private fun currentManagedRefresh(actor: LiveCredentials): List<ManagedSessionRefresh> {
+        val held=vault.managedRefresh(managedSessionRefresh)
+        if(held.any { it.matches(actor) })throw LiveFailure("managed_refresh_requires_reconciliation")
+        return held
+    }
+    private fun refreshManagedActor(actor: LiveCredentials,scope: SessionScope,
+        publish: (WireObject,LiveCredentials,SessionScope)->SessionScope): Pair<LiveCredentials,SessionScope> {
+        val (original,reservation)=synchronized(fence) {
+            fence.assert(scope)
+            val held=currentManagedRefresh(actor)
+            if(hasPendingRefresh() || guestDeletion!=null || accountDeletion!=null || enrollment!=null ||
+                accountRecovery!=null || faceLifecycle!=null || cameraLoginHeld || audienceOperationPending || guardianWithdrawalOperationPending)
+                throw LiveFailure("managed_refresh_lifecycle_requires_reconciliation")
+            if(held.size>=ManagedSessionRefresh.LIMIT)throw LiveFailure("managed_refresh_journal_full")
+            val durable=vault.load()["credentials"]?.let(NativeProtocol::obj)
+            if(credentials?.token!=actor.token || credentials?.refresh!=actor.refresh ||
+                durable?.get("access_token")!=actor.token || durable?.get("refresh_token")!=actor.refresh)
+                throw LiveFailure("session_changed")
+            val next=ManagedSessionRefresh.create(baseUrl,actor)
+            if(!vault.changeManagedRefresh(held,held+next))throw LiveFailure("managed_refresh_requires_reconciliation")
+            held to next
+        }
+        try {
+            val value=json("/auth/session/refresh",scope,null,"POST",reservation.request(actor))
+            val next=parseCredentials(value,actor.account)
+            reservation.assertSuccessor(next)
+            synchronized(fence) {
+                fence.assert(scope)
+                val durable=vault.load()["credentials"]?.let(NativeProtocol::obj)
+                if(durable?.get("access_token")!=actor.token || durable?.get("refresh_token")!=actor.refresh)
+                    throw LiveFailure("session_changed")
+                val nextScope=publish(value,next,scope)
+                // The successor is already durable. If cleanup fails the hold
+                // remains for the old token and never resends it.
+                runCatching { vault.changeManagedRefresh(original+reservation,original) }
+                return next to nextScope
+            }
+        } catch(error: Exception) {
+            synchronized(fence) {
+                if(currentScope()==scope && credentials?.token==actor.token && credentials?.refresh==actor.refresh) {
+                    runCatching {
+                        val durable=vault.load()
+                        val previous=durable["credentials"]?.let(NativeProtocol::obj)
+                        if(previous?.get("access_token")==actor.token && previous?.get("refresh_token")==actor.refresh) {
+                            val candidate=durable-"credentials"
+                            vault.save(candidate);storage.clear();storage.putAll(candidate)
+                        }
+                    }
+                    credentials=null;fence.switch(null);clearPrivateScope()
+                }
+            }
+            throw error
+        }
+    }
     private fun refreshActor(initial: LiveCredentials,initialScope: SessionScope,
         publish: (WireObject,LiveCredentials,SessionScope)->SessionScope): Pair<LiveCredentials,SessionScope> {
+        currentManagedRefresh(initial)
+        if(managedSessionRefresh) {
+            if(!needsRefresh(initial))return initial to initialScope
+            return refreshManagedActor(initial,initialScope,publish)
+        }
         var actor=initial;var scope=initialScope;var rotations=0
         while(needsRefresh(actor)) {
             if(rotations++>=3)throw LiveFailure("refresh_delivery_requires_status")
@@ -412,6 +471,7 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         val lifecycle=held["face_lifecycle"]?.let { FaceLifecycleJournal.restore(it,baseUrl) }
         if(lifecycle?.blocksPrivate==true)return false
         val credentials=(held["credentials"] as? Map<*,*>)?.let(NativeProtocol::obj)?.let { parseCredentials(it,account) } ?: return false
+        if(runCatching { currentManagedRefresh(credentials) }.isFailure)return false
         val identity=held["device"] as? Map<*,*> ?: return false
         return credentials.method=="registered_face" && identity["account"]==account && identity["device"]==device
             && BackgroundTransfers.permitted(held["background_upload"],account,device,batch)
@@ -420,6 +480,7 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
         val body=synchronized(fence) {
             fence.assert(scope)
             if(scope.accountId!=null || credentials!=null || storageBlocked)throw LiveFailure("anonymous_signup_scope_changed")
+            if(vault.managedRefresh(managedSessionRefresh).isNotEmpty())throw LiveFailure("managed_refresh_requires_reconciliation")
             val key=vault.managedSignupKey(managedAnonymousSignup)
             if(managedAnonymousSignup) {
                 if(key==null || !Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").matches(key))
@@ -436,9 +497,11 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
     }
     suspend fun bootstrap(): WireObject = withContext(Dispatchers.IO) { mutex.withLock {
         val restoreScope=currentScope()
-        synchronized(fence) {
+        val managedHolds=synchronized(fence) {
         fence.assert(restoreScope)
         val loaded=try { vault.load() } catch(problem: Exception) { storageBlocked=true;throw problem }
+        val holds=vault.managedRefresh(managedSessionRefresh)
+        if(managedSessionRefresh && loaded["refresh_delivery"]!=null)throw LiveFailure("legacy_refresh_requires_reconciliation")
         if(loaded.isEmpty() && vault.hasEnrollmentKeys()) { storageBlocked=true;throw LiveFailure("enrollment_storage_unavailable") }
         storageBlocked=false;storage.clear();storage.putAll(loaded.filterValues { it!=null })
         faceLifecycle=try { storage["face_lifecycle"]?.let { FaceLifecycleJournal.restore(it,baseUrl) } } catch(problem: Exception) { storageBlocked=true;throw problem }
@@ -483,9 +546,16 @@ class CloudflareRepository private constructor(private val suppliedContext: Cont
             if(credentials!=null && credentials!!.account!=it.account)throw LiveFailure("enrollment_scope_changed")
             return@withLock emptyMap()
         }
+        holds
         }
-        cancelRetiredRefresh()
+        if(!managedSessionRefresh)cancelRetiredRefresh()
         if(cameraLoginHeld)return@withLock emptyMap()
+        val predecessor=credentials
+        if(predecessor!=null && managedHolds.any { it.matches(predecessor) }) {
+            synchronized(fence) { credentials=null;fence.switch(null);clearPrivateScope() }
+            if(predecessor.method=="registered_face" && identity?.account==predecessor.account)return@withLock emptyMap()
+            throw LiveFailure("managed_refresh_requires_reconciliation")
+        }
         if(credentials!=null) {
             try { ensureFresh();return@withLock json("/me") }
             catch(error: LiveFailure) { if(error.status !in listOf(401,403) || error.code in AudienceProtocol.gateErrors || hasPendingRefresh())throw error;synchronized(fence) { credentials=null;if(faceLifecycle==null)storage.remove("credentials");if(PushOperationRetention.isLegacy(storage["pending"]) || PushOperationRetention.isLegacy(pending?.wire()) || DownloadRecoveryRetention.isLegacy(storage["pending"]) || DownloadRecoveryRetention.isLegacy(pending?.wire())) { /* Retain until an exact typed receipt or acknowledged independent adoption. */ }
