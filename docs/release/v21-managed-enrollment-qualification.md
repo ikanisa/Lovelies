@@ -44,11 +44,10 @@ This reconciles completion, not lost token delivery. The registered account
 can resume authenticated use through the bounded returning path below. There
 is no change to the deployed constructor or live infrastructure.
 
-Client integration still has a separate startup dependency: the existing
-Android, iOS and JavaScript anonymous-signup clients send an empty body, while
-the managed candidate requires a stable operation key. Add durable per-guest
-signup intent handling rather than silently falling back or generating a fresh
-key after an uncertain result.
+The shipping clients still use the legacy anonymous signup wire. The
+opt-in Android, iOS and JavaScript candidate paths reserve a stable
+operation key before a managed signup instead of falling back or generating
+a fresh key after an uncertain result. The managed path is off by default.
 
 ## Same-device returning sign-in
 
@@ -110,3 +109,36 @@ journey. The current returning lane requires live existing provider custody;
 it cannot re-establish that custody after completed logout. Re-establishing a
 session safely for the same account, independent of the retired credential,
 and qualifying native and web wire behavior remain release gates.
+
+## Native refresh transport and terminal logout regression
+
+Run `scripts/test-native-v21-refresh.sh` on macOS with the pinned Xcode and
+Android JDK/SDK, Gradle dependencies cached for offline use, and the existing
+qualified Android JSON runtime jar in `LOVELIES_HTTP_JSON_RUNTIME`. Set
+`TEST_DATABASE_URL` to a disposable loopback PostgreSQL 17 cluster, not a
+development or hosted application database. Each case creates and drops a new
+database. The loopback bridge exposes only the test candidate for the duration
+of a case. Neither shipping client enables the candidate.
+
+The Swift host executable uses the real repository and NativeURLTransport.
+The Android JVM case uses the real repository and CloudflareTransport. Both
+use synthetic in-process vaults. An acknowledged guest refresh persists the
+same-account successor. In the lost case the bridge drops the real 200 after
+v21 completes; a new repository sees the unresolved marker, without
+dispatching again or creating a new guest. Each mode asserts one received
+refresh request, one handler admission, one synthetic provider refresh, and
+one durable successor with its predecessor ciphertext removed. Only the lost
+case discards a reply.
+
+A separate v21 handler regression proves that a fresh signed proof can return
+to the registered account while its provider session is live, but not after
+confirmed terminal logout. The new proof is refused before inference; the
+registered profile remains and no replacement account/session is issued.
+This does not establish same-account provider re-authentication. The missing
+capability is a freshly authenticated provider session for the **already
+linked identity**, with binding, expiry, revocation and consent qualified. Do
+not substitute another anonymous login, reuse the retired credential, or
+weaken logout to pass it.
+
+No device Keystore/Keychain or UI, actual provider, real recognition, hosted
+release, or process-persistent native vault acceptance is implied.

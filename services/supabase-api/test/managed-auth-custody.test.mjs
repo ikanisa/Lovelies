@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { isAbsolute } from 'node:path';
 import { fixture, seedAccount, privateRows, intent } from './restore-database-fixture.mjs';
 import { migrationLineages } from './consolidation/migration-lineages.mjs';
 import { createSyntheticManagedAuthCustody } from '../src/managed-auth-custody.ts';
@@ -29,7 +33,7 @@ async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,re
       assert.equal((await bindings())[0].creation_marker,marker);
       assert.equal((await bindings())[0].state,'creating');
       await f.h.engine.query('INSERT INTO auth.users(id,is_anonymous) VALUES($1,true)',[tokens.user_id]);
-      await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,now())',[tokens.session_id,tokens.user_id]);
+      await f.h.engine.query('INSERT INTO auth.sessions(id,user_id,created_at) VALUES($1,$2,to_timestamp($3::double precision/1000.0))',[tokens.session_id,tokens.user_id,clock.at]);
       if(timeout)throw new Error('simulated provider timeout after external effect');
       return tokens;
     },
@@ -764,6 +768,37 @@ for(const mode of ['confirmed','reply-lost','not-retired']){
   });
 }
 
+test('full registered logout leaves no same-account authority for a fresh signed selfie',async t=>{
+  const f=await setup(t,{validityMs:3600000});
+  let logoutCalls=0;
+  const custody=await createSyntheticManagedAuthCustody({...f.config,provider:{...f.config.provider,signOut:async access=>{
+    assert.equal(access,f.tokens.access_token);logoutCalls++;
+    await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1 AND user_id=$2',[f.tokens.session_id,f.tokens.user_id]);
+  }}});
+  const flow=await managedEnrollment(f,{binding:custody});
+  const original=await flow.finish(200);
+  const returning=async()=>flow.local.json('/auth/face/challenge',{
+    body:{face_handle:flow.challenge.face_handle,device_id:flow.challenge.device_id}
+  },201);
+  // Demonstrate that the exact device/reference can return before logout.
+  const before=await returning();
+  const authenticated=await flow.local.json('/auth/face/complete',{body:await captureProofs(flow.local,before,flow.key.privateKey)},200);
+  assert.equal(authenticated.account_id,original.account_id);
+  await flow.local.json('/auth/logout',{token:authenticated.access_token,body:{}},200);
+  await flow.local.json('/me',{token:authenticated.access_token},401);
+  const fresh=await returning();
+  assert.notEqual(fresh.challenge_id,before.challenge_id);
+  const refused=await flow.local.json('/auth/face/complete',{body:await captureProofs(flow.local,fresh,flow.key.privateKey)},503);
+  assert.deepEqual(refused,{error:{code:'managed_returning_predecessor_unavailable'}});
+  assert.equal(flow.calls(),2,'post-logout proof must not reach inference');
+  assert.equal(logoutCalls,1);assert.equal(f.calls(),1);assert.equal(f.refreshCalls(),0);
+  const [binding]=await f.bindings();
+  assert.equal(binding.state,'retired');assert.equal(binding.ciphertext,null);
+  assert.equal(Number((await f.h.engine.query('SELECT count(*) AS n FROM auth.sessions WHERE id=$1',[binding.auth_session_id])).rows[0].n),0);
+  assert.equal((await privateRows(f.h,'SELECT id FROM lovelies_private.sessions WHERE account_id=$1 AND revoked_at IS NULL',[original.account_id])).length,0);
+  assert.equal((await privateRows(f.h,"SELECT id FROM lovelies_private.face_profiles WHERE account_id=$1 AND status='active'",[original.account_id])).length,1);
+});
+
 test('shared JavaScript client completes signed v21 returning login and exact logout using the actual handler',async t=>{
   const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
   await flow.finish(200);
@@ -892,4 +927,63 @@ for(const loseReply of [false,true])test(`managed JS refresh ${loseReply?'fails 
   }
   assert.equal(rotations,1);
   assert.equal(f.refreshCalls(),1);
+});
+
+const swiftJourney=process.env.LOVELIES_SWIFT_MANAGED_HTTP_BIN;
+const androidJourney=process.env.LOVELIES_ANDROID_MANAGED_HTTP_RUNNER;
+for(const [consumer,runner] of [['Swift',swiftJourney],['Android',androidJourney]])
+for(const mode of ['acknowledged','lost'])test(`native ${consumer} v21 TCP HTTP refresh: ${mode}`,{
+  skip:!(runner&&process.env.TEST_DATABASE_URL)
+},async t=>{
+  assert.equal(process.platform,'darwin');
+  assert(isAbsolute(runner));
+  const f=await setup(t,{validityMs:3600000});
+  const handler=createCombinedQualificationHandler(createApp(f.db,f.context.env,f.config.now),f.custody);
+  if(consumer==='Android')f.clock.at-=880000;
+  const arrivals={signup:0,refresh:0},admissions={signup:0,refresh:0};let discarded=0,bridgeFailure=false;
+  const server=createServer(async(incoming,outgoing)=>{
+    const path=incoming.url;
+    const route=path==='/auth/anonymous'?'signup':path==='/auth/session/refresh'?'refresh':null;
+    if(route)arrivals[route]++;
+    try{
+      let size=0;const chunks=[];
+      for await(const chunk of incoming){size+=chunk.length;if(size>1024)throw Error('oversized_fixture_request');chunks.push(chunk);}
+      const headers=new Headers();
+      for(const [key,value] of Object.entries(incoming.headers))if(value!==undefined)headers.set(key,Array.isArray(value)?value.join(','):value);
+      const request=new Request('http://127.0.0.1'+path,{method:incoming.method,headers,...(size?{body:Buffer.concat(chunks)}:{})});
+      if(route)admissions[route]++;
+      if(route==='refresh'&&consumer==='Android')f.clock.at=Date.now();
+      const reply=await handler(request);
+      const data=Buffer.from(await reply.arrayBuffer());
+      if(route==='refresh'&&mode==='lost'&&discarded===0&&reply.ok){
+        assert.equal(reply.status,200);discarded++;outgoing.destroy();return;
+      }
+      outgoing.writeHead(reply.status,Object.fromEntries(reply.headers));
+      outgoing.end(data);
+    }catch{
+      bridgeFailure=true;outgoing.destroy();
+    }
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  try{
+    const origin='http://127.0.0.1:'+server.address().port;
+    const android=consumer==='Android';
+    await promisify(execFile)(runner,android?[]:[origin,mode],{
+      timeout:android?180000:45000,env:android?{...process.env,TEST_DATABASE_URL:undefined,
+        LOVELIES_ANDROID_MANAGED_HTTP_ORIGIN:origin,LOVELIES_ANDROID_MANAGED_HTTP_MODE:mode}:{PATH:process.env.PATH},maxBuffer:65536
+    });
+    const bindings=await f.bindings();
+    assert.deepEqual(arrivals,{signup:1,refresh:1});
+    assert.deepEqual(admissions,{signup:1,refresh:1});
+    assert.equal(f.calls(),1);
+    assert.equal(f.refreshCalls(),1);
+    assert.equal(discarded,mode==='lost'?1:0);
+    assert.equal(bridgeFailure,false);
+    assert.equal(bindings.filter(row=>row.state==='bound').length,1);
+    assert.equal(bindings.filter(row=>row.state==='superseded'&&row.ciphertext===null).length,1);
+    t.diagnostic(JSON.stringify({arrivals,admissions,provider:{signup:f.calls(),refresh:f.refreshCalls()},discarded}));
+  }finally{
+    server.closeAllConnections();
+    await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+  }
 });
