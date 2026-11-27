@@ -8,8 +8,9 @@ import { managedRefreshEffectID, managedSignupEffectID } from '../src/managed-au
 import { createApp, createCombinedQualificationHandler, createHandler } from '../src/index.ts';
 import { insertPreparedSession, prepareSession } from '../src/auth.ts';
 import { restoreOperationID } from '../src/restore-transaction.ts';
+import { LoveliesBackendClient } from '../../../clients/backend/client.mjs';
 import { SupabaseManagedAuth } from '../src/managed-auth-provider.ts';
-import { captureProofs, enroll, faceVerifierFixture, sign, encode } from './runtime-harness.mjs';
+import { captureProofs, enroll, faceVerifierFixture, fixturePng, sign, encode } from './runtime-harness.mjs';
 
 async function setup(t,{timeout=false,refreshMode='success',validityMs=180000,refreshValidityMs,beforeBridge}={}){
   const f=await fixture(t),account=await seedAccount(f.h),other=await seedAccount(f.h),attempt=randomUUID(),session=randomUUID();
@@ -762,3 +763,36 @@ for(const mode of ['confirmed','reply-lost','not-retired']){
     assert.equal((await privateRows(f.h,"SELECT status FROM lovelies_private.face_profiles WHERE account_id=$1",[before.account_id]))[0].status,'active');
   });
 }
+
+test('shared JavaScript client completes signed v21 returning login and exact logout using the actual handler',async t=>{
+  const f=await setup(t,{validityMs:3600000}),flow=await managedEnrollment(f);
+  await flow.finish(200);
+  let logoutCalls=0;
+  const custody=await createSyntheticManagedAuthCustody({...f.config,provider:{...f.config.provider,signOut:async access=>{
+    assert.equal(access,f.tokens.access_token);
+    await f.h.engine.query('DELETE FROM auth.sessions WHERE id=$1 AND user_id=$2',[f.tokens.session_id,f.tokens.user_id]);
+  }}});
+  const handler=createCombinedQualificationHandler(createApp(f.db,{...f.context.env,FACE_AUTH_VERIFIER:{fetch:async request=>{
+    const form=await request.formData(),envelope=JSON.parse(String(form.get('envelope')));
+    return Response.json({...await faceVerifierFixture(envelope,form),verified_at:f.clock.at});
+  }}},f.config.now),custody);
+  const client=new LoveliesBackendClient({baseUrl:'https://fixture.invalid/functions/v1/lovelies-api',now:f.config.now,
+    fetch:async (url,init)=>{
+      if(new URL(url).pathname.endsWith('/auth/logout')){
+        logoutCalls++;
+        assert.equal(client.session,null);
+        assert.deepEqual(JSON.parse(init.body),{});
+      }
+      return handler(new Request(url,init));
+    }});
+  const challenge=await client.startFaceLogin({faceHandle:flow.challenge.face_handle,deviceId:flow.challenge.device_id,accountId:flow.signup.account_id});
+  const signer=async data=>new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},flow.key.privateKey,data));
+  await client.uploadFaceCapture(challenge,{bytes:fixturePng('shared-js-logout'),mime:'image/png',index:0,sign:signer});
+  await client.completeFaceLogin(challenge,{sign:signer});
+  assert.equal((await client.current()).user_id,flow.signup.account_id);
+  await client.logout();
+  assert.equal(client.session,null);
+  await client.logout();
+  assert.equal(logoutCalls,1);
+  assert.equal((await f.bindings())[0].state,'retired');
+});

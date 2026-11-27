@@ -110,8 +110,25 @@ test('fresh-face/current/refresh/logout use actual routes and expose no credenti
   assert.deepEqual(calls.map((c) => c.path), ['/auth/face/challenge', `/auth/face/proof/${CHALLENGE}/0`, '/auth/face/complete', '/me', '/auth/session/refresh', '/auth/logout']);
   assert.deepEqual(calls[0].body, { face_handle: FACE_HANDLE, device_id: DEVICE });
   assert.deepEqual(calls[4].body, { refresh_token: 'synthetic-refresh-vector' });
+  assert.deepEqual(calls[5].body, {});
+  assert.equal(calls[5].headers.authorization, `Bearer ${token()}`);
   assert.equal(calls[3].headers.authorization, `Bearer ${token()}`);
   assert.ok(calls.every((c) => c.credentials === 'omit' && c.cache === 'no-store' && c.redirect === 'error'));
+});
+
+test('an uncertain logout stays locally signed out and does not resend a credential', async () => {
+  let client;
+  const f = fixture({ '/auth/logout': ({ body }) => {
+    assert.equal(client.session, null);
+    assert.deepEqual(body, {});
+    return Response.json({ error: { code: 'managed_auth_logout_outcome_unresolved' } }, { status: 503 });
+  } });
+  client = f.client;
+  await login(client);
+  await assert.rejects(client.logout(), { code: 'managed_auth_logout_outcome_unresolved', status: 503 });
+  await client.logout();
+  assert.equal(f.calls.filter(call => call.path === '/auth/logout').length, 1);
+  assert.equal(client.session, null);
 });
 
 test('wrong current account and changed refresh subject are refused', async () => {

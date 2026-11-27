@@ -332,8 +332,9 @@ export class LoveliesBackendClient {
     const previous = this.#credentials;
     this.clearSession();
     if (!previous) return;
-    // Clear locally before waiting, even when revocation cannot reach the server.
-    await this.#request('/auth/logout', { method: 'POST', scope: { epoch: this.#epoch }, token: previous.token, body: previous.refreshToken ? { refresh_token: previous.refreshToken } : undefined });
+    // Clear locally first. The signed bearer, not the refresh secret, selects
+    // the one server session to revoke.
+    await this.#request('/auth/logout', { method: 'POST', scope: { epoch: this.#epoch }, token: previous.token, body: {} });
   }
   /** Read bounded account metadata. Backend authorization remains authoritative.
    * @param {{query?:string,status?:'all'|'registered'|'anonymous'|'deleted',limit?:number,cursor?:string}} options
