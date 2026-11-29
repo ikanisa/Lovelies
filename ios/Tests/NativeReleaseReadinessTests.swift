@@ -2,14 +2,21 @@ import Foundation
 
 @main struct NativeReleaseReadinessTests {
     static var checks = 0
-    static func expect(_ condition: @autoclosure () -> Bool, _ label: String) throws {
-        guard condition() else { throw NativeAPIError.unsupported("Release protocol failure: " + label) }; checks += 1
+    static func expect(_ condition: @autoclosure () throws -> Bool, _ label: String) throws {
+        guard try condition() else { throw NativeAPIError.unsupported("Release protocol failure: " + label) }; checks += 1
     }
     static func reject(_ label: String, _ work: () throws -> Void) throws {
         do { try work() } catch { checks += 1; return }
         throw NativeAPIError.unsupported("Expected rejection: " + label)
     }
     static func main() throws {
+        let hostedOrigin = "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-api"
+        try expect(try NativeConfiguration.validatedOrigin(hostedOrigin + "/").absoluteString == hostedOrigin, "hosted Supabase origin is canonical")
+        for candidate in ["", "$(LOVELIES_API_ORIGIN)", "http://localhost:54321/functions/v1/lovelies-api", "https://company.example", "https://user@company.example/functions/v1/lovelies-api", "https://company.example:8443/functions/v1/lovelies-api", "https://company.example/functions/v1/../v1/lovelies-api", "https://company.example/functions/v1/%6covelies-api", hostedOrigin + "?token=x", hostedOrigin + "#x"] {
+            try reject("unsafe or unconfigured production API") { _ = try NativeConfiguration.validatedOrigin(candidate) }
+        }
+        try expect(try NativeConfiguration.validatedOrigin("http://localhost:8787", allowLocalHTTP: true).absoluteString == "http://localhost:8787", "simulator fixture remains explicitly debug only")
+
         let account = UUID().uuidString.lowercased(), operation = UUID().uuidString.lowercased(), request = UUID().uuidString.lowercased()
         var receipt = NativeRegisteredDeletionRecord(accountID: account, operationKey: operation, statusToken: "lvd_" + String(repeating: "a", count: 64), apiOrigin: "https://fixture/functions/v1/lovelies-api", preparedAt: Date())
         let origin = URL(string: receipt.apiOrigin)!

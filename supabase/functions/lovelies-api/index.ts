@@ -1,3 +1,5 @@
+import { publicApiBase } from '../../../services/supabase-api/src/endpoint-configuration.ts';
+import { uploadBudgetKeys } from '../../../services/supabase-api/src/upload-budgets.ts';
 import { connectPostgres } from '../../../services/supabase-api/src/database.ts';
 import { SupabasePrivateBucket } from '../../../services/supabase-api/src/storage.ts';
 import { PostgresJobQueue } from '../../../services/supabase-api/src/jobs.ts';
@@ -29,11 +31,12 @@ const env:SupabaseEnv={
   QUARANTINE:new SupabasePrivateBucket(projectUrl,storageSecret,'lovelies-quarantine'),
   PRIVACY_EXPORTS:new SupabasePrivateBucket(projectUrl,storageSecret,'lovelies-privacy-exports'),
   PHOTO_JOBS:new PostgresJobQueue(db),
-  PUBLIC_API_BASE_URL:value('PUBLIC_API_BASE_URL')??project.origin+'/functions/v1/lovelies-api',
+  PUBLIC_API_BASE_URL:publicApiBase(value('PUBLIC_API_BASE_URL')??project.origin+'/functions/v1/lovelies-api',value('APP_ENV')??'production'),
 };
 for(const name of ['AUTH_SIGNING_SECRET','MEDIA_SIGNING_SECRET','FACE_AUTH_POLICY_VERSION','PHOTO_MODEL_VERSION','PHOTO_CONSENT_POLICY_VERSION','APPLE_BUNDLE_ID','APPLE_APP_ID','APPLE_SUBSCRIPTION_PRODUCT_ID','GOOGLE_PLAY_PACKAGE_NAME','GOOGLE_PLAY_SUBSCRIPTION_PRODUCT_ID','GOOGLE_PLAY_SERVICE_ACCOUNT_EMAIL','GOOGLE_PLAY_SERVICE_ACCOUNT_PRIVATE_KEY','GOOGLE_PLAY_SERVICE_ACCOUNT_PRIVATE_KEY_ID','GOOGLE_PLAY_RTDN_AUDIENCE','GOOGLE_PLAY_RTDN_SERVICE_ACCOUNT_EMAIL','ALLOWED_ORIGINS','PUBLIC_APP_BASE_URL','INTERNAL_MAINTENANCE_SECRET','LOVELIES_FACE_RECONCILE_TOKEN'] as const){
   const configured=value(name);if(configured)env[name]=configured;
 }
+for(const name of uploadBudgetKeys){const configured=value(name);if(configured!==undefined)env[name]=configured;}
 const inferenceUrl=value('ML_INFERENCE_URL'),inferenceSecret=value('ML_INFERENCE_SECRET');
 if(inferenceUrl&&inferenceSecret){
   const model=createModelServices({PHOTOS:env.PHOTOS,QUARANTINE:env.QUARANTINE,MODEL_VERSION:env.PHOTO_MODEL_VERSION??'',FACE_AUTH_POLICY_VERSION:env.FACE_AUTH_POLICY_VERSION??'',

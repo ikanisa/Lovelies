@@ -1,3 +1,4 @@
+import { adminSearch, adminStatus, readAdminPage, selectAdminPage } from './child-pagination.ts';
 import { audienceProjection } from './audience.ts';
 import { accountRoles, base64url, decodeBase64url } from './auth.ts';
 import { cancelDeviceLifecycle, unusedPendingConsents } from './face-profile.ts';
@@ -143,40 +144,97 @@ async function listUsers(params: URLSearchParams, ctx: AppContext, actor: Actor)
         return { users: page.map(summary), page: { limit: filter.limit, has_more: hasMore, next_cursor: next } };
     })));
 }
+type AccountSection = 'sessions' | 'support' | 'safety' | 'privacy' | 'history';
+async function accountSection(id: string, kind: AccountSection, params: URLSearchParams, ctx: AppContext) {
+    const statuses: Record<AccountSection, string[]> = {
+        sessions: ['all', 'attention', 'active', 'refreshable', 'revoked', 'expired'],
+        support: ['all', 'attention', 'open', 'under_review', 'resolved', 'closed'],
+        safety: ['all', 'attention', 'open', 'under_review', 'resolved', 'rejected'],
+        privacy: ['all', 'attention', 'pending_approval', 'approved', 'queued', 'processing', 'completed', 'rejected', 'failed', 'cancelled'],
+        history: ['all'],
+    };
+    const page = readAdminPage(params, { scope: `admin.user.${kind}:${id}`, statuses: statuses[kind],
+        defaultLimit: kind === 'sessions' ? limits.sessions : kind === 'history' ? limits.history : limits.cases_per_kind,
+        ranked: kind === 'sessions' });
+    if (kind === 'sessions') {
+        const search = adminSearch(page.q, ['id', 'auth_method']);
+        const status = adminStatus(page.status, 'status', ['active', 'refreshable']);
+        const result = await selectAdminPage(ctx, page, { select: '*', from: `(SELECT s.id,s.auth_method,s.created_at,s.expires_at,
+            CASE WHEN s.revoked_at IS NOT NULL OR s.refresh_consumed_at IS NOT NULL THEN 'revoked'
+              WHEN s.refresh_expires_at<=clock.now THEN 'expired' WHEN NOT (${sessionAuthority}) THEN 'revoked'
+              WHEN s.expires_at>clock.now THEN 'active' ELSE 'refreshable' END status,
+            CASE WHEN s.refresh_expires_at>clock.now AND ${sessionAuthority} THEN 0 ELSE 1 END queue_rank
+            FROM sessions s JOIN accounts a ON a.id=s.account_id CROSS JOIN (SELECT ? AS now,? AS policy,? AS photo_policy) clock
+            WHERE a.id=?) entries`, where: [search.clause, status.clause],
+            values: [...clockValues(ctx), id, ...search.values, ...status.values] });
+        // The ranking field only drives continuation, not an authorization claim.
+        return { ...result, items: result.items.map(({ queue_rank: _rank, ...row }) => row) };
+    }
+    if (kind === 'support') {
+        const search = adminSearch(page.q, ['id', 'subject', 'category']);
+        const status = adminStatus(page.status, 'status', ['open', 'under_review']);
+        return await selectAdminPage(ctx, page, { select: 'id,subject,status,category,created_at,updated_at', from: 'support_requests',
+            where: ['account_id=?', search.clause, status.clause], values: [id, ...search.values, ...status.values] });
+    }
+    if (kind === 'safety') {
+        const search = adminSearch(page.q, ['id', 'outcome']);
+        const status = adminStatus(page.status, 'status', ['open', 'under_review']);
+        return await selectAdminPage(ctx, page, { select: '*', from: `(SELECT id,status,outcome,created_at,reviewed_at,
+            CASE WHEN reporter_id=? AND subject_id=? THEN 'reporter_and_subject'
+              WHEN reporter_id=? THEN 'reporter' ELSE 'subject' END relation
+            FROM safety_reports WHERE reporter_id=? OR subject_id=?) entries`,
+            where: [search.clause, status.clause], values: [id, id, id, id, id, ...search.values, ...status.values] });
+    }
+    if (kind === 'privacy') {
+        const search = adminSearch(page.q, ['id', 'request_type']);
+        const status = adminStatus(page.status, 'status', ['pending_approval', 'approved', 'queued', 'processing', 'failed']);
+        return await selectAdminPage(ctx, page, { select: 'id,request_type,status,created_at,reviewed_at,completed_at,failure_code', from: 'privacy_requests',
+            where: ['subject_id=?', search.clause, status.clause], values: [id, ...search.values, ...status.values] });
+    }
+    const search = adminSearch(page.q, ['id', 'action']);
+    return await selectAdminPage(ctx, page, { select: 'id,action,created_at', from: 'audit_events',
+        where: [`(actor_id=? OR subject_id=? OR entity_id IN (
+            SELECT id FROM support_requests WHERE account_id=? UNION ALL
+            SELECT id FROM safety_reports WHERE reporter_id=? OR subject_id=? UNION ALL
+            SELECT id FROM privacy_requests WHERE subject_id=? UNION ALL
+            SELECT id FROM sessions WHERE account_id=?))`, search.clause],
+        values: [id, id, id, id, id, id, id, ...search.values] });
+}
+async function userSection(id: string, kind: AccountSection, params: URLSearchParams, ctx: AppContext, actor: Actor): Promise<Response> {
+    const section = await ctx.db.transaction(async () => {
+        await requireOperator(ctx, actor);
+        if (!await ctx.db.one('SELECT id FROM accounts WHERE id=?', id)) throw new ApiError(404, 'account_not_found');
+        const result = await accountSection(id, kind, params, ctx);
+        await audit(ctx, actor, 'admin.user.' + kind + '.list', id, id);
+        await requireOperator(ctx, actor);
+        return { ...result, user_id: id, section: kind };
+    });
+    await requireOperator(ctx, actor);
+    return ok(section);
+}
 async function userDetail(id: string, ctx: AppContext, actor: Actor): Promise<Response> {
-    return ok((await ctx.db.transaction(async () => {
-        (await requireOperator(ctx, actor));
-        const account = (await ctx.db.one<Account>(`${clockSql} SELECT ${summaryFields} FROM accounts a CROSS JOIN clock WHERE a.id=?`, ...clockValues(ctx), id));
-        if (!account)
-            throw new ApiError(404, 'account_not_found');
-        const sessions = (await ctx.db.all(`${clockSql} SELECT s.id,s.auth_method,s.created_at,s.expires_at,
-      CASE WHEN s.revoked_at IS NOT NULL OR s.refresh_consumed_at IS NOT NULL THEN 'revoked'
-        WHEN s.refresh_expires_at<=clock.now THEN 'expired'
-        WHEN NOT (${sessionAuthority}) THEN 'revoked'
-        WHEN s.expires_at>clock.now THEN 'active' ELSE 'refreshable' END status
-      FROM sessions s JOIN accounts a ON a.id=s.account_id CROSS JOIN clock WHERE a.id=?
-      ORDER BY s.created_at DESC,s.id LIMIT ?`, ...clockValues(ctx), id, limits.sessions + 1));
-        const support = (await ctx.db.all(`SELECT id,subject,status,category,created_at,updated_at FROM support_requests
-      WHERE account_id=? ORDER BY created_at DESC,id LIMIT ?`, id, limits.cases_per_kind + 1));
-        const safety = (await ctx.db.all(`SELECT id,status,outcome,created_at,reviewed_at,
-      CASE WHEN reporter_id=? AND subject_id=? THEN 'reporter_and_subject'
-        WHEN reporter_id=? THEN 'reporter' ELSE 'subject' END relation
-      FROM safety_reports WHERE reporter_id=? OR subject_id=? ORDER BY created_at DESC,id LIMIT ?`, id, id, id, id, id, limits.cases_per_kind + 1));
-        const privacy = (await ctx.db.all(`SELECT id,request_type,status,created_at,reviewed_at,completed_at,failure_code
-      FROM privacy_requests WHERE subject_id=? ORDER BY created_at DESC,id LIMIT ?`, id, limits.cases_per_kind + 1));
-        const history = (await ctx.db.all(`SELECT id,action,created_at FROM audit_events
-      WHERE actor_id=? OR subject_id=? OR entity_id IN (
-        SELECT id FROM support_requests WHERE account_id=? UNION ALL
-        SELECT id FROM safety_reports WHERE reporter_id=? OR subject_id=? UNION ALL
-        SELECT id FROM privacy_requests WHERE subject_id=? UNION ALL
-        SELECT id FROM sessions WHERE account_id=?) ORDER BY created_at DESC,id LIMIT ?`, id, id, id, id, id, id, id, limits.history + 1));
-        (await audit(ctx, actor, 'admin.user.read', id, id));
-        return { user: summary(account), audience: await audienceProjection(ctx, id), sessions: sessions.slice(0, limits.sessions),
-            cases: { support: support.slice(0, limits.cases_per_kind), safety: safety.slice(0, limits.cases_per_kind), privacy: privacy.slice(0, limits.cases_per_kind) },
-            history: history.slice(0, limits.history), limits,
-            has_more: { sessions: sessions.length > limits.sessions, support: support.length > limits.cases_per_kind,
-                safety: safety.length > limits.cases_per_kind, privacy: privacy.length > limits.cases_per_kind, history: history.length > limits.history } };
-    })));
+    const detail = await ctx.db.transaction(async () => {
+        await requireOperator(ctx, actor);
+        const account = await ctx.db.one<Account>(`${clockSql} SELECT ${summaryFields} FROM accounts a CROSS JOIN clock WHERE a.id=?`, ...clockValues(ctx), id);
+        if (!account) throw new ApiError(404, 'account_not_found');
+        const params = new URLSearchParams();
+        const sessions = await accountSection(id, 'sessions', params, ctx);
+        const support = await accountSection(id, 'support', params, ctx);
+        const safety = await accountSection(id, 'safety', params, ctx);
+        const privacy = await accountSection(id, 'privacy', params, ctx);
+        const history = await accountSection(id, 'history', params, ctx);
+        const sections = { sessions, support, safety, privacy, history };
+        const audience = await audienceProjection(ctx, id);
+        await audit(ctx, actor, 'admin.user.read', id, id);
+        await requireOperator(ctx, actor);
+        return { user: summary(account), audience, sessions: sessions.items,
+            cases: { support: support.items, safety: safety.items, privacy: privacy.items },
+            history: history.items, limits,
+            pages: Object.fromEntries(Object.entries(sections).map(([name, result]) => [name, result.page])),
+            has_more: Object.fromEntries(Object.entries(sections).map(([name, result]) => [name, result.page.has_more])) };
+    });
+    await requireOperator(ctx, actor);
+    return ok(detail);
 }
 async function requireFreshFace(ctx: AppContext, actor: Actor): Promise<void> {
     (await requireOperator(ctx, actor));
@@ -279,6 +337,11 @@ export async function handleAdminUsers(request: Request, ctx: AppContext): Promi
         if (request.method !== 'GET')
             throw new ApiError(405, 'method_not_allowed');
         return (await listUsers(url.searchParams, ctx, actor));
+    }
+    const child=/^\/admin\/users\/([0-9a-f-]{36})\/(sessions|support|safety|privacy|history)$/i.exec(path);
+    if(child){
+        if(request.method!=='GET')throw new ApiError(405,'method_not_allowed');
+        return userSection(uuid(child[1]),child[2] as AccountSection,url.searchParams,ctx,actor);
     }
     const detail = /^\/admin\/users\/([0-9a-f-]{36})$/i.exec(path);
     const revoke = /^\/admin\/users\/([0-9a-f-]{36})\/sessions\/revoke$/i.exec(path);

@@ -1,5 +1,11 @@
 # Lovelies native iOS frontend
 
+## Reconciled implementation — 1 November 2026
+
+The app uses the owner-selected Supabase Edge Function at `https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-api`. The Release origin requires HTTPS on port 443. The processed Info.plist gate rejects missing, credential-bearing, noncanonical or incorrect-path API origins while preserving the existing bundle identity and signing controls.
+
+[Native reconciliation and acceptance](../android/NATIVE_RECONCILIATION.md) identifies the combined contracts, regression suites and outstanding Apple/device gates. Earlier verification records below remain historical evidence for their stated source and environment.
+
 Guest deletion is available before face enrollment through native confirmation
 and the existing Privacy route. Keychain restores the original request before
 anonymous bootstrap, preserves a same-account credential rotation across an

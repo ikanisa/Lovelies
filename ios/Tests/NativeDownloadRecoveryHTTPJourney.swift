@@ -9,6 +9,7 @@ import FoundationNetworking
 // store, production recognition or provider completion result.
 private final class DownloadHTTPVault: NativeSecretStore, @unchecked Sendable {
     let root: URL
+    var authorityNamespace: String { "download-http-fixture:" + root.standardizedFileURL.path }
     init(root: URL) throws {
         self.root = root
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

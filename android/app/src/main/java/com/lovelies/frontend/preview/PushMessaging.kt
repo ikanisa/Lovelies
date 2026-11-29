@@ -24,6 +24,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal object PushConfiguration {
+    const val CHANNEL="lovelies-updates"
     // SharedPreferences may change its in-memory value even when commit fails.
     // Do not treat that unconfirmed write as an opt-in in this process.
     @Volatile private var preferenceWriteUnconfirmed=false
@@ -35,7 +36,13 @@ internal object PushConfiguration {
             .setProjectId(required[0]).setApplicationId(required[1]).setApiKey(required[2]).setGcmSenderId(required[3]).build())
         return FirebaseMessaging.getInstance()
     }
-    fun permitted(context: Context)=Build.VERSION.SDK_INT<33 || ContextCompat.checkSelfPermission(context,Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED
+    fun runtimePermitted(context: Context)=Build.VERSION.SDK_INT<33 || ContextCompat.checkSelfPermission(context,Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED
+    fun permitted(context: Context): Boolean {
+        if(!runtimePermitted(context) || !NotificationManagerCompat.from(context).areNotificationsEnabled())return false
+        return Build.VERSION.SDK_INT<26 || context.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)?.importance!=NotificationManager.IMPORTANCE_NONE
+    }
+    fun permissionRequested(context: Context)=context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE).getBoolean("permission_requested",false)
+    fun markPermissionRequested(context: Context)=context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE).edit().putBoolean("permission_requested",true).commit()
     fun optedIn(context: Context)=!preferenceWriteUnconfirmed && context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE).getBoolean("opted_in",false)
     @Synchronized fun setOptedIn(context: Context,value: Boolean): Boolean {
         preferenceWriteUnconfirmed=true
@@ -47,6 +54,7 @@ internal object PushConfiguration {
         if(FirebaseApp.getApps(context).isNotEmpty())FirebaseMessaging.getInstance().isAutoInitEnabled=false
     }
     fun rotationPending(context: Context)=context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE).getBoolean("rotation_pending",false)
+    fun rotationVersion(context: Context)=rotationGeneration(context)
     @Synchronized fun rotationGeneration(context: Context)=context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE).getLong("rotation_generation",0)
     @Synchronized fun markRotation(context: Context) {
         val preferences=context.getSharedPreferences("lovelies-device-push",Context.MODE_PRIVATE)
@@ -83,29 +91,67 @@ class PushRegistration(private val context: Context,private val repository: Clou
             val saved=runCatching { PushConfiguration.setOptedIn(context,true) }.getOrDefault(false)
             if(!saved)throw LiveFailure("push_preference_unavailable")
         }
-        val device=repository.identity?.device ?: throw LiveFailure("push_operation_account_changed",403,true)
+        val device=repository.identity?.device ?: throw LiveFailure("push_operation_scope_changed")
         val generation=PushConfiguration.rotationGeneration(context)
-        val assertCurrent={ repository.fence.assert(owned);if(repository.credentials?.account!=account || repository.credentials?.method!="registered_face" || repository.identity?.device!=device)throw LiveFailure("push_operation_account_changed",403,true) }
-        val allowed={ PushConfiguration.optedIn(context) && PushConfiguration.permitted(context) }
-        val disable={ runCatching { PushConfiguration.disableAutoInitIfInitialized(context) };Unit }
-        if(!allowed())disable()
-        try { PushRegistrationFlow(account,device,assertCurrent,allowed,
-            recover={ repository.recoverPushOperation(device,assertCurrent) },
-            previous={ (repository.saved("push_registration") as? Map<*,*>)?.let(NativeProtocol::obj) },
-            token={
-                assertCurrent();if(!allowed())throw LiveFailure("push_permission_changed",409,true)
-                val messaging=PushConfiguration.initialize(context);messaging.isAutoInitEnabled=true
-                suspendCancellableCoroutine<String> { continuation->messaging.token.addOnCompleteListener { result ->
-                    if(continuation.isActive) { if(result.isSuccessful)continuation.resume(result.result) else continuation.resumeWithException(LiveFailure("push_registration_failed")) }
-                } }
-            },
-            register={ token,guard -> repository.registerPushToken(token,device,guard) },
-            remove={ id,guard -> repository.removePushRegistration(id,device,guard) },disable=disable).run() }
-        finally { if(!allowed())disable() }
+        fun assertCurrent() {
+            repository.fence.assert(owned)
+            if(repository.credentials?.account!=account || repository.credentials?.method!="registered_face" || repository.identity?.device!=device)throw LiveFailure("push_operation_account_changed",403,true)
+        }
+        val previous=(repository.saved("push_registration") as? Map<*,*>)?.let(NativeProtocol::obj)
+        fun allowed()=PushConfiguration.optedIn(context) && PushConfiguration.permitted(context)
+        suspend fun activeRows():List<WireObject> {
+            val wire=try { repository.get("/me/push-devices") } catch(problem: LiveFailure) {
+                if(problem.status !in setOf(404,405))throw problem
+                emptyMap()
+            }
+            val rows=wire["items"]?.let { NativeProtocol.rows(it) } ?: emptyList()
+            repository.fence.assert(owned)
+            return rows.filter { it["platform"]=="android" && it["auth_device_id"]==device && it["active"] in setOf(true,1,1L) }
+        }
+        if(!PushConfiguration.optedIn(context) || !PushConfiguration.permitted(context)) {
+            runCatching { PushConfiguration.disableAutoInitIfInitialized(context) }
+            // An uncertain earlier registration gets lookup only after opt-out.
+            // Known active devices are still retired while that receipt waits.
+            var held:LiveFailure?=null
+            try { repository.reconcilePushOperations { false } }
+            catch(problem:LiveFailure) { if(problem.code !in setOf("push_registration_pending_revocation","push_operation_requires_status"))throw problem;held=problem }
+            val ids=activeRows().map { NativeProtocol.id(it["id"]) } + listOfNotNull(previous?.takeIf { it["account"]==account && it["device"]==device }?.get("id")?.let(NativeProtocol::id))
+            for(id in ids.distinct()) {
+                assertCurrent();repository.removePushDevice(id,allowNewAfterTerminal=enable==false);assertCurrent()
+            }
+            if(previous?.get("account")==account && previous["device"]==device)repository.remember("push_registration",null)
+            runCatching { PushConfiguration.disableAutoInitIfInitialized(context) }
+            if(held!=null)throw held
+            return
+        }
+        assertCurrent();repository.reconcilePushOperations(::allowed);assertCurrent()
+        if(!allowed())throw LiveFailure("push_permission_changed",409,true)
+        val messaging=PushConfiguration.initialize(context);messaging.isAutoInitEnabled=true
+        val token=suspendCancellableCoroutine<String> { continuation->messaging.token.addOnCompleteListener { result ->
+            if(continuation.isActive) { if(result.isSuccessful)continuation.resume(result.result) else continuation.resumeWithException(LiveFailure("push_registration_failed")) }
+        } }
         assertCurrent()
-        // A callback arriving while token/receipt work was suspended owns a
-        // newer generation and must be observed by the next foreground pass.
-        if(allowed())PushConfiguration.acknowledgeRotation(context,generation)
+        if(!allowed()) {
+            PushConfiguration.markRotation(context);runCatching { PushConfiguration.disableAutoInitIfInitialized(context) }
+            throw LiveFailure("push_permission_changed",409,true)
+        }
+        val hash=NativeProtocol.sha256(token.toByteArray())
+        val rows=activeRows()
+        val retained=previous?.takeIf { it["account"]==account && it["hash"]==hash && it["device"]==device && rows.any { row->row["id"]==it["id"] } }
+        val id=if(retained!=null)NativeProtocol.id(retained["id"]) else {
+            val receipt=repository.registerPushToken(token,::allowed,allowNewAfterTerminal=enable==true);repository.fence.assert(owned)
+            val result=NativeProtocol.obj(receipt["result"]);val current=NativeProtocol.obj(receipt["current"])
+            if(!allowed() || result["active"]!=true || result["platform"]!="android" || NativeProtocol.integer(current["active"],0,1)!=1L || current["auth_device_id"]!=device) {
+                PushConfiguration.markRotation(context);throw LiveFailure("push_registration_pending_revocation",503,true)
+            }
+            NativeProtocol.id(result["id"]).also { repository.remember("push_registration",mapOf("account" to account,"device" to device,"id" to it,"hash" to hash)) }
+        }
+        // Replacement is durably confirmed before any prior token is retired.
+        for(row in activeRows())if(row["id"]!=id) {
+            repository.removePushDevice(NativeProtocol.id(row["id"]));repository.fence.assert(owned)
+        }
+        if(!allowed()) { PushConfiguration.markRotation(context);throw LiveFailure("push_registration_pending_revocation",503,true) }
+        PushConfiguration.acknowledgeRotation(context,generation)
     }
 }
 class LoveliesMessagingService: FirebaseMessagingService() {
@@ -118,7 +164,7 @@ class LoveliesMessagingService: FirebaseMessagingService() {
         val id=runCatching { NativeProtocol.id(message.data["id"] ?: message.data["notification_id"]) }.getOrNull() ?: return
         if(Build.VERSION.SDK_INT>=26) {
             val manager=getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel("lovelies-updates",getString(R.string.notification_channel),NotificationManager.IMPORTANCE_DEFAULT).apply {
+            manager.createNotificationChannel(NotificationChannel(PushConfiguration.CHANNEL,getString(R.string.notification_channel),NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description=getString(R.string.controller_a6e0f9a6503b);lockscreenVisibility=android.app.Notification.VISIBILITY_PRIVATE
             })
         }
@@ -127,7 +173,7 @@ class LoveliesMessagingService: FirebaseMessagingService() {
         val open=Intent(this,MainActivity::class.java).setAction("$packageName.notification.$id")
             .putExtra("notification_id",id).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val tap=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val notification=NotificationCompat.Builder(this,"lovelies-updates").setSmallIcon(R.drawable.ic_notification)
+        val notification=NotificationCompat.Builder(this,PushConfiguration.CHANNEL).setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title)).setContentText(getString(R.string.notification_body))
             .setAutoCancel(true).setContentIntent(tap).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).build()
         if(!PushConfiguration.optedIn(this) || !PushConfiguration.permitted(this))return

@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 
 private final class FixtureVault: NativeSecretStore, @unchecked Sendable {
+    let authorityNamespace = "managed-refresh-fixture-" + UUID().uuidString.lowercased()
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     func read(_ name: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return values[name] }

@@ -1,3 +1,4 @@
+import { databaseTlsConfiguration, type DatabaseTlsPolicy } from './endpoint-configuration.ts';
 import postgres from 'postgres';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ApiError, type Binding, type Database, type InvocationAuthorityOutcomeCode } from './types.ts';
@@ -282,13 +283,14 @@ export class PostgresDatabase implements Database {
   async close():Promise<void>{await this.connection.close?.();}
 }
 
-export function connectPostgres(url:string,rootCertificate?:string,fence?:DatabaseFence):PostgresDatabase {
+export function connectPostgres(url:string,rootCertificate?:string,fence?:DatabaseFence,policy?:DatabaseTlsPolicy):PostgresDatabase {
   const target=new URL(url);
   if(!['postgres:','postgresql:'].includes(target.protocol))throw new Error('PostgreSQL URL required');
   const local=['127.0.0.1','localhost','::1','[::1]'].includes(target.hostname);
+  const tls = policy ?? (local && !rootCertificate ? {mode:'disable-internal' as const,trustedPlaintextHosts:[target.hostname]} : {});
   // Transaction-pooler safe: no named prepared statements/session state.
   const sql=postgres(url,{prepare:false,max:3,idle_timeout:20,connect_timeout:10,
-    ssl:local?false:rootCertificate?{rejectUnauthorized:true,ca:rootCertificate}:'verify-full',connection:{search_path:'lovelies_private,pg_catalog',application_name:'lovelies-supabase-api'},
+    ssl:databaseTlsConfiguration(url,rootCertificate,tls),connection:{search_path:'lovelies_private,pg_catalog',application_name:'lovelies-supabase-api'},
     types:{bigint:{to:20,from:[20],serialize:(value:unknown)=>String(value),parse:(value:string)=>{
       const number=Number(value);if(!Number.isSafeInteger(number))throw new Error('Unsafe database integer');return number;
     }}},onnotice:()=>{}});

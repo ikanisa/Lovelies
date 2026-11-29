@@ -1,3 +1,4 @@
+import type { QueueAdmission } from './types.ts';
 import { maintainAudience } from './audience.ts';
 import { unsupportedCleanupScanCounts } from './cleanup-scan.ts';
 import { ApiError, digest, stable, record, type AppContext, type Database } from './types.ts';
@@ -13,13 +14,57 @@ import { pruneRefreshDeliveries } from './refresh-delivery.ts';
 
 export class PostgresJobQueue {
   constructor(private readonly db:Database,private readonly now=Date.now){}
-  async send(input:unknown):Promise<void>{
+  async send(input:unknown):Promise<QueueAdmission>{
     const message=record(input);
     if(!['photo','privacy','notification'].includes(message.category)||!message.payload||Object.keys(message).some(key=>!['category','payload'].includes(key)))throw new ApiError(500,'invalid_job');
     const payload=stable(message.payload);if(payload.length>16384)throw new ApiError(500,'job_too_large');
     const id=await digest(stable(message));
-    await this.db.run("INSERT INTO job_queue(id,category,payload_json,state,available_at,created_at) VALUES(?,?,?,'pending',?,?) ON CONFLICT(id) DO NOTHING",id,message.category,payload,this.now(),this.now());
+    return this.db.transaction(async()=>{
+      const inserted=await this.db.one<{id:string}>("INSERT INTO job_queue(id,category,payload_json,state,available_at,created_at) VALUES(?,?,?,'pending',?,?) ON CONFLICT(id) DO NOTHING RETURNING id",id,message.category,payload,this.now(),this.now());
+      const row=await this.db.one<{category:string;payload_json:string;state:QueueAdmission['state']}>('SELECT category,payload_json,state FROM job_queue WHERE id=?',id);
+      if(!row||row.category!==message.category||row.payload_json!==payload||!['pending','processing','completed','failed'].includes(row.state))
+        throw new ApiError(503,'job_queue_binding_invalid');
+      const terminal=row.state==='completed'||row.state==='failed';
+      let domain_terminal=false;
+      if(terminal){
+        const body=record(message.payload);
+        // Verify the exact domain identity. A missing or still-live record is
+        // unresolved; a terminal queue state alone cannot acknowledge handoff.
+        if(message.category==='photo'&&Object.keys(body).length===1&&typeof body.attempt_id==='string'){
+          const domain=await this.db.one<{status:string}>('SELECT status FROM processing_attempts WHERE id=?',body.attempt_id);
+          domain_terminal=!!domain&&['completed','failed','cancelled'].includes(domain.status);
+        }else if(message.category==='privacy'&&Object.keys(body).length===1&&typeof body.request_id==='string'){
+          const domain=await this.db.one<{status:string}>('SELECT status FROM privacy_requests WHERE id=?',body.request_id);
+          domain_terminal=!!domain&&['completed','rejected','cancelled'].includes(domain.status);
+        }else if(message.category==='notification'&&Object.keys(body).length===1&&typeof body.notification_id==='string'){
+          const domain=await this.db.one<{status:string}>('SELECT status FROM notification_jobs WHERE notification_id=?',body.notification_id);
+          domain_terminal=!!domain&&['accepted','cancelled','inbox_only'].includes(domain.status)&&!await jobDomainPending(this.db,'notification',body);
+        }
+      }
+      return {id,state:row.state,admission:terminal?'terminal':inserted?'queued':'existing',domain_terminal};
+    });
   }
+}
+/** Reads durable domain state. Queue completion never substitutes for an
+ * export/erasure/publication/provider receipt, including after transport loss. */
+export async function jobDomainPending(db:Database,category:string,payload:unknown):Promise<boolean>{
+  const body=record(payload),field=category==='photo'?'attempt_id':category==='privacy'?'request_id':category==='notification'?'notification_id':null;
+  if(!field||Object.keys(body).length!==1||typeof body[field]!=='string')throw new ApiError(500,'job_handoff_unverified');
+  if(category==='photo'){
+    const row=await db.one<{status:string}>('SELECT status FROM processing_attempts WHERE id=?',body[field]);
+    if(row&&!['queued','running','completed','failed','cancelled'].includes(row.status))throw new ApiError(503,'job_domain_state_unverified');
+    return !!row&&['queued','running'].includes(row.status);
+  }
+  if(category==='privacy'){
+    const row=await db.one<{status:string}>('SELECT status FROM privacy_requests WHERE id=?',body[field]);
+    if(row&&!['pending_approval','queued','approved','processing','failed','completed','rejected','cancelled'].includes(row.status))throw new ApiError(503,'job_domain_state_unverified');
+    return !!row&&['queued','approved','processing','failed'].includes(row.status);
+  }
+  const row=await db.one<{status:string}>('SELECT status FROM notification_jobs WHERE notification_id=?',body[field]);
+  if(!row)return false;
+  if(!['queued','dispatched','ambiguous','accepted','cancelled','inbox_only'].includes(row.status))throw new ApiError(503,'job_domain_state_unverified');
+  if(['queued','dispatched','ambiguous'].includes(row.status))return true;
+  return !!await db.one("SELECT id FROM notification_deliveries WHERE notification_id=? AND (status IN('dispatching','ambiguous') OR status='queued' AND (attempts>0 OR provider_receipt IS NOT NULL OR lease_token IS NOT NULL OR lease_until IS NOT NULL)) LIMIT 1",body[field]);
 }
 
 type Job={id:string;category:string;payload_json:string;attempts:number;lease_token:string|null};

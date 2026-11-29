@@ -25,7 +25,7 @@ class DownloadOperationRecoveryTest {
     private fun failure(code: String,block: ()->Unit) {
         try { block();fail("Expected $code") } catch(problem: LiveFailure) { assertEquals(code,problem.code) }
     }
-    private class Disk(initial: WireObject): RepositoryVault {
+    private class Disk(initial: WireObject): TestAuthorityVault() {
         var value=initial
         var beforeSave: ((WireObject)->Unit)?=null
         var afterSave: ((WireObject)->Unit)?=null
@@ -46,7 +46,7 @@ class DownloadOperationRecoveryTest {
     }
     private inner class Fixture(initial: WireObject=emptyMap(),val sessionID: String=session,val owner: String=account,val disk: Disk=Disk(initial)) {
         private val originalExpiry=((disk.value["download_operation"] ?: disk.value["download_uncertainty"]) as? Map<*,*>)?.get("session_expires") as? Long
-        val actor=LiveCredentials(owner,"synthetic-$sessionID","synthetic-refresh","registered_face",originalExpiry ?: (System.currentTimeMillis()+3_600_000),emptyMap())
+        val actor=LiveCredentials(owner,"synthetic-$sessionID","synthetic-refresh","registered_face",originalExpiry ?: (System.currentTimeMillis()+3_600_000),mapOf("access_token" to "synthetic-$sessionID","refresh_token" to "synthetic-refresh","auth_method" to "registered_face"))
         val calls=mutableListOf<Pair<String,WireObject>>()
         val receipts=mutableMapOf<String,WireObject>()
         val signPhases=mutableListOf<String>()
@@ -167,7 +167,7 @@ class DownloadOperationRecoveryTest {
         val f=Fixture();f.ready();f.disk.beforeSave={value->if(value.containsKey("download_operation"))throw LiveFailure("synthetic-disk-full")}
         failure("download_storage_unavailable") { runBlocking { f.repo.original(photo) } }
         assertTrue(f.calls.isEmpty());assertNotNull(f.repo.saved("download_uncertainty"))
-        f.disk.beforeSave=null;f.repo.authenticationLost()
+        f.disk.beforeSave=null;f.repo.authenticationLost().join()
         assertNotNull(f.disk.value["download_uncertainty"])
     }
     @Test fun stageFailureAndStagedCommitLossPreserveExactRecoverableContentIntent()=runBlocking {
@@ -252,7 +252,7 @@ class DownloadOperationRecoveryTest {
         val evidence=f.disk.value+mapOf("push_operation_legacy" to mapOf("unknown" to "retained"))
         assertEquals(staged.wire(),StoreRecoveryRetention.keep(evidence,emptyMap())["download_operation"])
         assertEquals(evidence["push_operation_legacy"],StoreRecoveryRetention.keep(evidence,emptyMap())["push_operation_legacy"])
-        f.repo.authenticationLost();assertTrue(f.disk.files.isEmpty());assertEquals(staged.wire(),f.disk.value["download_operation"])
+        f.repo.authenticationLost().join();assertTrue(f.disk.files.isEmpty());assertEquals(staged.wire(),f.disk.value["download_operation"])
     }
     @Test fun expiredStagingIsRetiredWhileExactMinimalOperationEvidenceRemains()=runBlocking {
         val f=Fixture();f.ready();val staged=f.repo.original(photo)

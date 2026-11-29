@@ -34,7 +34,7 @@ jobs:
           python3 scripts/project-consolidation-audit.py \
             --repo "$GITHUB_WORKSPACE" \
             --output "$RUNNER_TEMP/lovelies-project-source" \
-            --base 34b30678a64bf00933c8aeb979cccbcf622aa338 \
+            --base 385de8659b737cbb383f184ce014d7dc165a2a1c \
             --main "$AUDIT_MAIN_SHA" \
             --candidate 385de8659b737cbb383f184ce014d7dc165a2a1c \
             --export f5363103083f060653e23099977cdc1953e5d829

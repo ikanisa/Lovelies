@@ -4,6 +4,7 @@ import CryptoKit
 // Isolated protocol, protected-journal and actor-fence fixtures. These do not
 // establish hosted guardian review, legal age, camera or physical-device proof.
 private final class AudienceSecrets: NativeSecretStore, @unchecked Sendable {
+    let authorityNamespace = "fixture-" + UUID().uuidString.lowercased()
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var refuseJournal = false
@@ -32,10 +33,16 @@ private enum AudienceFixture {
         .object(["id": .string(request), "child_account_id": .string(child), "state": .string(state), "revision": .integer(1), "policy_version": .string(NativeAudienceProjection.policy), "created_at": iso(Date().addingTimeInterval(-60)), "expires_at": iso(expiry), "purposes": capabilities(enabled)])
     }
     static func projection(band: String = "unknown", status: String = "unknown", version: Int = 0, enabled: Bool = false, request: WireValue = .null, review: WireValue = .null, account: String = account) -> WireValue {
-        .object(["protocol": .string(NativeAudienceProjection.protocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
-                 "audience": .object(["age_band": .string(band), "status": .string(status), "version": .integer(version), "policy_version": band == "unknown" ? .null : .string(NativeAudienceProjection.policy), "next_review_at": review]),
-                 "guardian_request": request, "capabilities": capabilities(enabled)])
+        let known = band != "unknown", deadline = review == .null && known ? iso(Date().addingTimeInterval(600)) : review
+        let authority = enabled ? (request["expires_at"] == .null ? deadline : iso(min((try? NativeRefreshDeliveryRecord.date(deadline)) ?? .distantPast, (try? NativeRefreshDeliveryRecord.date(request["expires_at"])) ?? .distantPast))) : .null
+        return .object(["protocol": .string(NativeAudienceProjection.protocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
+            "audience": .object(["at_least_13": known ? .bool(band != "under13") : .null, "guardian_required": known ? .bool(band == "13_17") : .null,
+                "status": .string(status), "version": .integer(version), "policy_version": known ? .string(NativeAudienceProjection.policy) : .null,
+                "source": known ? .string("self_declaration") : .null, "rule_version": known ? .string("audience-13-plus-guardian-v1") : .null, "territory": known ? .string("global") : .null,
+                "declared_at": known ? iso(Date().addingTimeInterval(-60)) : .null, "next_review_at": deadline, "review_required": .bool(false)]),
+            "guardian_request": request, "capabilities": capabilities(enabled), "authority_expires_at": authority])
     }
+
     static func credential(account: String = account, method: String = "anonymous") throws -> NativeCredentials {
         let claims: WireValue = .object(["sub": .string(account), "auth_method": .string(method), "exp": .integer(Int(Date().timeIntervalSince1970) + 900)])
         return try NativeCredentials(.object(["access_token": .string("fixture." + (try claims.encoded()).base64URL + ".fixture"), "refresh_token": .string("audience-fixture-refresh"), "account_id": .string(account), "auth_method": .string(method), "expires_in": .integer(900), "roles": .strings(["user"])]))
@@ -54,6 +61,7 @@ private actor AudienceTransport: NativeTransport {
     let secrets: AudienceSecrets, method: String
     private var value: WireValue = AudienceFixture.projection()
     private var loseMutation = false, losePrivacy = false, changeProduct = false, foreignReply = false
+    private var loseAccountRead = false
     private var profileStatus = 200
     private var profileBody: WireValue = .object(["user_id": .string(AudienceFixture.account), "name": .string("Synthetic adult"), "profile_scope": .string("registered_face_profile")])
     private(set) var privacyBodies: [Data] = []
@@ -62,6 +70,7 @@ private actor AudienceTransport: NativeTransport {
     init(secrets: AudienceSecrets, method: String = "anonymous") { self.secrets = secrets; self.method = method }
     nonisolated func cancelPending() {}
     func interruptNextMutation() { loseMutation = true }
+    func interruptNextAccountRead() { loseAccountRead = true }
     func interruptNextPrivacy() { losePrivacy = true }
     func revokeAfterProductReply() { changeProduct = true }
     func setProjection(_ projection: WireValue) { value = projection }
@@ -71,7 +80,10 @@ private actor AudienceTransport: NativeTransport {
     func send(_ request: URLRequest, limit: Int) async throws -> NativeHTTPReply {
         let path = request.url!.path; paths.append(path)
         if path == "/me/profile" { return try reply(profileBody, status: profileStatus) }
-        if path == "/me" { return try reply(.object(["user_id": .string(AudienceFixture.account), "authenticated": .bool(method == "registered_face"), "auth_method": .string(method)])) }
+        if path == "/me" {
+            if loseAccountRead { loseAccountRead = false; throw URLError(.networkConnectionLost) }
+            return try reply(.object(["user_id": .string(AudienceFixture.account), "authenticated": .bool(method == "registered_face"), "auth_method": .string(method)]))
+        }
         if path == "/me/audience", request.httpMethod == "GET" {
             return try reply(foreignReply ? AudienceFixture.changing(value, "account_id", .string(AudienceFixture.other)) : value)
         }
@@ -85,7 +97,7 @@ private actor AudienceTransport: NativeTransport {
                 guard saved.0 == data else { return try reply(.object(["error": .object(["code": .string("operation_key_conflict")])]), status: 409) }
                 return try reply(saved.1)
             }
-            let band = try body.text("age_band")
+            let band = body["at_least_13"].bool == false ? "under13" : body["guardian_required"].bool == true ? "13_17" : "18_plus"
             value = AudienceFixture.projection(band: band, status: band == "under13" ? "blocked" : band == "13_17" ? "guardian_pending" : "eligible", version: 1, enabled: band == "18_plus")
             acknowledged[key] = (data, value)
             if loseMutation { loseMutation = false; throw URLError(.networkConnectionLost) }
@@ -120,6 +132,17 @@ private actor AudienceTransport: NativeTransport {
         _ = try await repository.bootstrap(); return (repository, secrets, transport)
     }
     static func main() async throws {
+        let v15: WireValue = .object([
+            "protocol": .string(NativeAudienceProjection.legacyProtocolName), "policy_version": .string(NativeAudienceProjection.policy),
+            "account_id": .string(AudienceFixture.account), "guardian_request": .null,
+            "audience": .object(["age_band": .string("18_plus"), "status": .string("eligible"), "version": .integer(1),
+                                 "policy_version": .string(NativeAudienceProjection.policy), "next_review_at": .null]),
+            "capabilities": .object(["face_authentication": .bool(true), "photo_matching": .bool(true), "photo_processing": .bool(true)])])
+        let live = try NativeAudienceProjection(v15, account: AudienceFixture.account, fromCurrentSessionRead: true)
+        let sessionExpiry = Date().addingTimeInterval(120)
+        try require(try live.authorityExpiresAt(sessionExpiresAt: sessionExpiry, purpose: .faceAuthentication) == sessionExpiry, "v15 readback must end with the session")
+        let retained = try NativeAudienceProjection(v15, account: AudienceFixture.account, allowLegacyReceipt: true)
+        try rejects("Historical v15 receipt cannot authorize photos") { try retained.require(.photoProcessing) }
         let unknown = try NativeAudienceProjection(AudienceFixture.projection(), account: AudienceFixture.account)
         try require(unknown.ageBand == .unknown && unknown.version == 0, "Unknown became an adult declaration")
         try rejects("Unknown permitted face access") { try unknown.require(.faceAuthentication) }
@@ -150,7 +173,7 @@ private actor AudienceTransport: NativeTransport {
         try rejects("Wrong challenge purpose accepted") { _ = try NativeAudienceChallengeAuthority(AudienceFixture.changing(AudienceFixture.authority(), "purpose", .string("registration")), challenge: challenge) }
         try rejects("Authority outlived challenge") { _ = try NativeAudienceChallengeAuthority(AudienceFixture.authority(expiry: challenge.expiresAt.addingTimeInterval(1)), challenge: challenge) }
         try rejects("Expired capture authority accepted") { try NativeAudienceChallengeAuthority(AudienceFixture.authority(expiry: Date().addingTimeInterval(-1)), challenge: challenge).requireCurrent() }
-        let declaration: WireValue = .object(["age_band": .string("13_17"), "expected_version": .integer(0), "policy_version": .string(NativeAudienceProjection.policy)])
+        let declaration: WireValue = .object(["at_least_13": .bool(true), "guardian_required": .bool(true), "expected_version": .integer(0), "policy_version": .string(NativeAudienceProjection.policy)])
         let record = try NativeAudienceMutationRecord(origin: AudienceFixture.origin, accountID: AudienceFixture.account, path: "/me/audience", method: "PUT", body: declaration)
         try require(try JSONDecoder().decode(NativeAudienceMutationRecord.self, from: JSONEncoder().encode(record)) == record, "Exact journal did not survive restart encoding")
         try rejects("Journal origin substitution accepted") { try record.validate(origin: URL(string: "https://foreign.invalid")!) }
@@ -159,7 +182,7 @@ private actor AudienceTransport: NativeTransport {
         _ = try await repo.audience(); await transport.interruptNextMutation()
         try await rejectsAsync("Lost declaration reply claimed success") { _ = try await repo.declareAudience(.adult, expectedVersion: 0) }
         let journal = try await repo.pendingAudienceMutation()
-        try require(journal?.body["age_band"].string == "18_plus", "Original declaration key/body missing")
+        try require(journal?.body["at_least_13"].bool == true && journal?.body["guardian_required"].bool == false && journal?.body["age_band"] == .null, "Original declaration key/body missing")
         try await rejectsAsync("New declaration replaced uncertain mutation") { _ = try await repo.declareAudience(.teen, expectedVersion: 0) }
         try require(try secrets.read("audience-mutation-journal") != nil, "Uncertain journal was removed")
         try await repo.logout()
@@ -172,12 +195,20 @@ private actor AudienceTransport: NativeTransport {
         let heldBinding = await restarted.audienceSessionBinding()
         try require(heldBinding?.accountID == AudienceFixture.account && heldBinding?.registeredIdentity == false, "Restart changed original anonymous account")
         try await rejectsAsync("Restart bypassed suspended operation with face setup") { _ = try await restarted.startFace(consentPolicy: "face-v1", publicKey: .null) }
+        let held = try JSONDecoder().decode(NativeAudienceSuspensionRecord.self, from: secrets.read("audience-suspended-authority")!)
+        await transport.interruptNextAccountRead()
+        try await rejectsAsync("A historical operation reply released unconfirmed anonymous authority") { _ = try await restarted.retryAudienceMutation() }
+        let stillHeld = await restarted.summary()
+        try require(stillHeld == nil && (try secrets.read("audience-mutation-journal")) != nil, "Unconfirmed account check lost recovery or published the held session")
         let recovered = try await restarted.retryAudienceMutation()
         try require(recovered.ageBand == .adult, "Original declaration did not reconcile")
         let sent = await transport.mutations
-        try require(sent.count == 2 && sent[0] == sent[1], "Retry changed exact body or operation key")
+        try require(sent.count == 3 && sent.allSatisfy { $0 == sent[0] }, "Retry changed exact body or operation key")
         try require(try secrets.read("audience-mutation-journal") == nil, "Confirmed journal did not retire")
         try require(try secrets.read("audience-suspended-authority") == nil && secrets.read("credentials") != nil, "Reconciled same-account authority was lost or remained frozen")
+        let resumed = try JSONDecoder().decode(NativeCredentials.self, from: secrets.read("credentials")!)
+        try require(!resumed.authenticated && resumed.access_token == held.credentials.access_token && resumed.expiresAt == held.credentials.expiresAt &&
+                    (resumed.localAuthorityGeneration ?? 0) > (held.credentials.localAuthorityGeneration ?? 0), "Fresh account proof resumed only the original unexpired anonymous credential")
         await transport.revokeAfterProductReply()
         try await rejectsAsync("Private result published after audience revoke") { _ = try await restarted.protectedJSON("/product-fixture") }
         _ = try await restarted.protectedJSON("/privacy/center"); checks += 1

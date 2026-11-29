@@ -1,3 +1,5 @@
+import { accountCursor, accountQueryPage } from './account-pagination.ts';
+import { requireQueueAdmission } from './queue-admission.ts';
 import { audienceContext } from './audience.ts';
 import { ApiError, jsonBody, ok, stable, digest, uuid, record, type Actor, type AppContext, type Database } from './types.ts';
 import { assertOperationReceiptAvailable, assertRegisteredActor, executeOperation, prepareOperation, type PreparedOperation } from './operations.ts';
@@ -43,9 +45,10 @@ export async function enqueueNotification(ctx: AppContext, account: string, kind
     return id;
 }
 export async function handleNotifications(request: Request, ctx: AppContext): Promise<Response | null> {
-    const path = new URL(request.url).pathname, read = /^\/me\/notifications\/([0-9a-f-]{36})\/read$/i.exec(path), device = /^\/me\/push-devices\/([0-9a-f-]{36})$/i.exec(path);
+    const url = new URL(request.url), path = url.pathname, read = /^\/me\/notifications\/([0-9a-f-]{36})\/read$/i.exec(path), device = /^\/me\/push-devices\/([0-9a-f-]{36})$/i.exec(path);
+    const notification = /^\/me\/notifications\/([0-9a-f-]{36})$/i.exec(path);
     const pushOperation = path === '/me/push-operations';
-    if (!['/me/notification-settings', '/me/notifications', '/me/push-devices'].includes(path) && !read && !device && !pushOperation)
+    if (!['/me/notification-settings', '/me/notifications', '/me/push-devices'].includes(path) && !read && !notification && !device && !pushOperation)
         return null;
     const actor = await ctx.authenticate(request);
     (await assertRegisteredActor(ctx, actor));
@@ -122,10 +125,26 @@ export async function handleNotifications(request: Request, ctx: AppContext): Pr
             }
         }));
     }
+    if (notification || path === '/me/notifications' && request.method === 'GET') {
+        if (request.method !== 'GET') throw new ApiError(405, 'method_not_allowed');
+        return ok(await ctx.db.read(async () => {
+            await assertRegisteredActor(ctx, actor);
+            if (notification) {
+                const item = await ctx.db.one('SELECT id,kind,entity_id,title,created_at,read_at FROM notifications WHERE id=? AND account_id=?', uuid(notification[1]), actor.accountId);
+                if (!item) throw new ApiError(404, 'notification_unavailable');
+                await assertRegisteredActor(ctx, actor);
+                return { notification: item };
+            }
+            const { limit, cursor } = accountQueryPage(url.searchParams, actor.accountId, 'notifications', 'invalid_notification_page');
+            const rows = await ctx.db.all<{ id: string; created_at: number }>('SELECT id,kind,entity_id,title,created_at,read_at FROM notifications WHERE account_id=? AND (? IS NULL OR created_at<? OR (created_at=? AND id>?)) ORDER BY created_at DESC,id ASC LIMIT ?', actor.accountId, cursor?.created_at ?? null, cursor?.created_at ?? null, cursor?.created_at ?? null, cursor?.id ?? null, limit + 1);
+            const items = rows.slice(0, limit), total = (await ctx.db.one<{ n: number }>('SELECT count(*) n FROM notifications WHERE account_id=?', actor.accountId))!.n;
+            await assertRegisteredActor(ctx, actor);
+            return { items, notifications: items, page: { limit, total, next_cursor: rows.length > limit ? accountCursor(items.at(-1)!, actor.accountId, 'notifications') : null } };
+        }));
+    }
     if (request.method === 'GET')
         return ok((await ctx.db.transaction(async () => { (await assertRegisteredActor(ctx, actor)); if (path === '/me/notification-settings')
-            return (await settings(ctx, actor.accountId)); if (path === '/me/notifications')
-            return { items: (await ctx.db.all('SELECT id,kind,entity_id,title,created_at,read_at FROM notifications WHERE account_id=? ORDER BY created_at DESC,id LIMIT 100', actor.accountId)) }; if (path === '/me/push-devices')
+            return (await settings(ctx, actor.accountId)); if (path === '/me/push-devices')
             return { items: (await ctx.db.all('SELECT id,auth_device_id,platform,active,created_at,updated_at FROM push_devices WHERE account_id=?', actor.accountId)) }; throw new ApiError(405, 'method_not_allowed'); })));
     if (!['POST', 'PATCH', 'DELETE'].includes(request.method))
         throw new ApiError(405, 'method_not_allowed');
@@ -230,7 +249,7 @@ export async function flushNotificationOutbox(ctx: AppContext): Promise<void> {
             (await ctx.db.run("UPDATE notification_jobs SET status='cancelled' WHERE notification_id=?", row.notification_id));
             continue;
         }
-        await ctx.env.PHOTO_JOBS.send({ category: 'notification', payload: { notification_id: row.notification_id } });
+        requireQueueAdmission(await ctx.env.PHOTO_JOBS.send({ category: 'notification', payload: { notification_id: row.notification_id } }));
         // A queue refresh does not settle an earlier uncertain provider send.
         (await ctx.db.run("UPDATE notification_jobs SET status=CASE WHEN status='ambiguous' THEN 'ambiguous' ELSE 'dispatched' END,dispatched_at=? WHERE notification_id=? AND status IN('queued','dispatched','ambiguous')", ctx.now(), row.notification_id));
     }

@@ -10,7 +10,7 @@ import java.util.UUID
 /** Real production JVM repository and HttpURLConnection. Synthetic host vault;
  * does not exercise Android Keystore, UI or iOS transport. */
 class ManagedRefreshRepositoryHttpTest {
-    private class Vault: RepositoryVault {
+    private class Vault: TestAuthorityVault() {
         private var credentials: WireObject=emptyMap()
         private val signup=UUID.randomUUID().toString()
         private var holds=emptyList<ManagedSessionRefresh>()

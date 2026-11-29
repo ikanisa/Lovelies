@@ -1,8 +1,8 @@
 # Lovelies schema reconciliation rehearsal
 
-The retained main and draft each use schema versions 14 and 15 for different
-protocols. An unmodified draft migration stops at main v15 before changing
-the schema. A numeric version is not evidence that a database contains the
+The hosted migration chain and the November 1 implementation in PR #1 used
+schema versions 14 and 15 for different protocols. The original PR migration
+stops at hosted v15 before changing the schema. A numeric version is not evidence that a database contains the
 other lineage's objects. The current API now checks lineage discriminators
 as well as the version before health or application routes can succeed.
 
@@ -12,7 +12,7 @@ as well as the version before health or application routes can succeed.
 commit available in the checkout. When a commit is missing from a shallow or
 single-branch clone, the rehearsal reads shared and main migrations from
 `supabase/migrations` and the six PR #1 migrations from
-`source-history/2026-11-01/supabase/migrations`. It checks every SQL file against
+`services/supabase-api/test/consolidation/migrations`. It checks every SQL file against
 its SHA-256 in `services/supabase-api/test/consolidation/migrations.json` before
 adapting either migration history.
 
@@ -56,8 +56,8 @@ in the active migrations directory or run it against a running service.
 
 ## Restore-journal integration checkpoint
 
-The isolated integration branch combines the typed download protocol from main
-with the draft's manifest/recovery journal and private PostgreSQL custody.
+The implementation on `main` combines the typed download protocol with the
+manifest/recovery journal and private PostgreSQL custody from PR #1.
 Typed settlement still requires the exact download receipt. A generic
 restricted-abort request cannot advance a pending typed checkpoint. Manifest
 records are distinguished from inline records at the API journal client, and

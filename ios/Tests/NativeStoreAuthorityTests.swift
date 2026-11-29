@@ -7,6 +7,7 @@ import FoundationNetworking
 // One synthetic subject, real repository actor and the production MainActor
 // reducer. No Keychain, StoreKit, provider, UI lifecycle or remote endpoint runs.
 private final class StoreAuthoritySecrets: NativeSecretStore, @unchecked Sendable {
+    let authorityNamespace = "store-authority-fixture-" + UUID().uuidString.lowercased()
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     func read(_ name: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return values[name] }
@@ -20,14 +21,17 @@ private struct StoreAuthoritySigner: NativeDeviceSigner {
 private enum StoreAuthorityFixture {
     static let account = "00000000-0000-4000-8000-000000000181"
     static let origin = URL(string: "https://store-authority.invalid")!
-    static func credentials() throws -> NativeCredentials {
-        let claims: WireValue = .object(["sub": .string(account), "auth_method": .string("registered_face"), "exp": .integer(Int(Date().timeIntervalSince1970) + 900)])
+    static func credentials(in vault: StoreAuthoritySecrets) throws -> NativeCredentials {
+        let ledger = NativeAuthorityLedger(store: vault, origin: origin)
+        try ledger.restore()
+        let sessionID = UUID().uuidString.lowercased()
+        let claims: WireValue = .object(["sub": .string(account), "jti": .string(sessionID), "auth_method": .string("registered_face"), "exp": .integer(Int(Date().timeIntervalSince1970) + 900)])
         return try NativeCredentials(.object(["access_token": .string("fixture." + (try claims.encoded()).base64URL + ".fixture"),
-            "refresh_token": .string("synthetic-store-refresh"), "account_id": .string(account), "auth_method": .string("registered_face"),
-            "expires_in": .integer(900), "roles": .strings(["user"])]))
+            "refresh_token": .string("synthetic-store-refresh-" + sessionID), "account_id": .string(account), "auth_method": .string("registered_face"),
+            "expires_in": .integer(900), "roles": .strings(["user"]), "_lovelies_local_authority_generation": .integer(ledger.clock.snapshot())]))
     }
     static func audience(version: Int, eligible: Bool = true) -> WireValue {
-        .object(["protocol": .string(NativeAudienceProjection.protocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
+        .object(["protocol": .string(NativeAudienceProjection.legacyProtocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
             "audience": .object(["age_band": .string("18_plus"), "status": .string(eligible ? "eligible" : "suspended"), "version": .integer(version),
                 "policy_version": .string(NativeAudienceProjection.policy), "next_review_at": .null]),
             "guardian_request": .null, "capabilities": .object(["face_authentication": .bool(eligible), "photo_matching": .bool(eligible), "photo_processing": .bool(eligible)])])
@@ -88,7 +92,7 @@ private actor StoreAuthorityTransport: NativeTransport {
     }
     static func main() async throws {
         let secrets = StoreAuthoritySecrets(), transport = StoreAuthorityTransport()
-        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials()))
+        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials(in: secrets)))
         let privateRoot = FileManager.default.temporaryDirectory.appendingPathComponent("lovelies-store-authority-" + UUID().uuidString.lowercased(), isDirectory: true)
         let repository = BackendRepository(origin: StoreAuthorityFixture.origin, transport: transport, secrets: secrets, signer: StoreAuthoritySigner(),
             uploadFiles: NativeUploadPrivateFiles(root: privateRoot))
@@ -205,7 +209,7 @@ private actor StoreAuthorityTransport: NativeTransport {
         do { _ = try await retiringRead.value; throw NativeAPIError.invalidResponse }
         catch let failure as NativeStoreEntitlementFailure { try require(failure.authority.session == nil, "Late real-actor reply after logout retains a retired failure observation") }
 
-        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials()))
+        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials(in: secrets)))
         _ = try await repository.bootstrap(); _ = try await repository.audience()
         let returned = source.current()
         try require(returned.session?.accountID == initial.session?.accountID && returned.session!.epoch > initial.session!.epoch,
@@ -220,7 +224,7 @@ private actor StoreAuthorityTransport: NativeTransport {
     private static func schedulingChecks() async throws {
         for observerFirst in [false, true] {
             let secrets = StoreAuthoritySecrets(), transport = StoreAuthorityTransport()
-            try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials()))
+            try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials(in: secrets)))
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("lovelies-store-scheduler-" + UUID().uuidString.lowercased())
             let repository = BackendRepository(origin: StoreAuthorityFixture.origin, transport: transport, secrets: secrets,
                 signer: StoreAuthoritySigner(), uploadFiles: NativeUploadPrivateFiles(root: scratch))
@@ -297,7 +301,7 @@ private actor StoreAuthorityTransport: NativeTransport {
 
     private static func retirementFixture() async throws -> (BackendRepository, StoreAuthoritySecrets, StoreAuthorityTransport) {
         let secrets = StoreAuthoritySecrets(), transport = StoreAuthorityTransport()
-        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials()))
+        try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials(in: secrets)))
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("lovelies-store-retirement-" + UUID().uuidString.lowercased())
         let repository = BackendRepository(origin: StoreAuthorityFixture.origin, transport: transport, secrets: secrets,
             signer: StoreAuthoritySigner(), uploadFiles: NativeUploadPrivateFiles(root: scratch))
@@ -312,7 +316,7 @@ private actor StoreAuthorityTransport: NativeTransport {
             let id = reducer.beginRead(), read = Task { try await repository.storeEntitlement(readID: id) }
             await gate.waitUntilEntered()
             await repository.clearSession()
-            try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials()))
+            try secrets.write("credentials", data: JSONEncoder().encode(StoreAuthorityFixture.credentials(in: secrets)))
             _ = try await repository.bootstrap(); _ = try await repository.audience()
             let successor = source.current(); _ = reducer.observe(successor, source: source)
             try require(successor.session!.epoch > original.session!.epoch && reducer.refreshDecision(successor, source: source, active: true) == .none,

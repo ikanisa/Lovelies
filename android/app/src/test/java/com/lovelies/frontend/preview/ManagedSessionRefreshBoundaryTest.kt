@@ -13,7 +13,7 @@ class ManagedSessionRefreshBoundaryTest {
     private val newID="e263d27a-a911-45d4-ac34-41a1a4a883f9"
     private val old="lvs_"+"A".repeat(43)
     private val new="lvs_"+"B".repeat(43)
-    private class Vault(var slots: WireObject): RepositoryVault {
+    private class Vault(var slots: WireObject): TestAuthorityVault() {
         var held=emptyList<ManagedSessionRefresh>()
         override fun load()=slots
         override fun save(value: WireObject) { slots=value }

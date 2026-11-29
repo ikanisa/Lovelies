@@ -1,5 +1,7 @@
 # Main-branch consolidation checkpoint — 22 November 2026
 
+This file records the November 22 comparison. The November 29 consolidation joined both histories on `main` and resolved their code at its owning paths. Current schema and rehearsal instructions are in the [schema lineage record](schema-lineage-reconciliation.md).
+
 ## Scope and disposition
 
 The owner requested that completed project work be committed and pushed to
@@ -7,9 +9,9 @@ The owner requested that completed project work be committed and pushed to
 tooling. It does not claim that the earlier implementation candidate has been
 merged or that all historical chat deliverables have been recovered.
 
-The existing application source is retained unchanged. No force-push, branch
-deletion, deployment, database migration or store submission is part of this
-checkpoint. Locally hosted Supabase remains the selected architecture.
+The November 22 checkpoint retained the application source and recorded the
+self-hosted Supabase proposal from PR #1. The current application targets the
+owner-selected hosted Supabase project `ltqfplqevxztlswlzexn`.
 
 ## Pinned source histories observed before this checkpoint
 
@@ -85,7 +87,7 @@ can run, followed by a real rerun and inspection of its outputs. No billing
 settings, payment information, spending limits or branch protection were changed.
 A billing-unblocked runner would not itself establish application correctness.
 
-## Remaining source-integration work
+## Integration work identified on November 22
 
 The exact schema sources were inspected on both application workstreams:
 
@@ -100,11 +102,9 @@ These observations show distinct schema implementations; choosing the higher
 version number alone does not reconcile their migration histories or preserve
 both sets of behavior.
 
-Resolve the actual current-main/candidate conflicts without dropping either
-workstream. Reconcile schema versions and migration checksums before combining
-backend behavior; then validate backend contracts, both native clients, admin
-flows and deployment tooling against the resulting exact commit. Do not choose
-an entire branch as the conflict resolution merely to obtain a merge commit.
+The November 29 merge resolved the conflicts in the application, native clients,
+admin and tooling. The normal backend runs the hosted v15 migration chain.
+The schema reconciliation tests retain the other chain as checksum-verified fixtures.
 
 Historical Drive recovery records explicitly distinguish preserved snapshots
 from a complete current-source export. Do not overlay older snapshots onto active

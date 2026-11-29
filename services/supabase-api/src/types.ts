@@ -40,10 +40,19 @@ export type PhotoAuthorityProfile = Readonly<{ account_id:string; profile_id:str
 export interface PhotoProcessorFetcher extends ServiceFetcher {
     fetch(input:string|Request|URL,init?:RequestInit,assertAuthority?:(stage:PhotoAuthorityStage,profile?:PhotoAuthorityProfile)=>Promise<void>):Promise<Response>;
 }
+/** A stable queue key is not proof that a worker can still consume it. */
+export type QueueAdmission = Readonly<{
+    id: string;
+    state: 'pending' | 'processing' | 'completed' | 'failed';
+    admission: 'queued' | 'existing' | 'terminal';
+    domain_terminal: boolean;
+}>;
 export interface SupabaseEnv {
+    UPLOAD_MAX_INFLIGHT?:string; UPLOAD_MAX_RESERVED_SOURCE_BYTES?:string; UPLOAD_MAX_DAILY_SOURCE_BYTES?:string;
+    UPLOAD_MAX_DAILY_RESERVATIONS?:string; PHOTO_MAX_DAILY_ATTEMPTS?:string;
     HOSTED_OPENFACE?: import('./hosted-openface-client.ts').HostedOpenFace;
     PHOTOS: PrivateBucket; QUARANTINE: PrivateBucket; PRIVACY_EXPORTS: PrivateBucket;
-    PHOTO_JOBS: {send(body:unknown):Promise<void>};
+    PHOTO_JOBS: {send(body:unknown):Promise<QueueAdmission | void>};
     FACE_AUTH_VERIFIER?: ServiceFetcher; PHOTO_PROCESSOR?: PhotoProcessorFetcher;
     MODEL_SERVICE_READINESS?: (signal?:AbortSignal)=>Promise<boolean>;
     INFERENCE_ENGINE_IDENTITY?: string;

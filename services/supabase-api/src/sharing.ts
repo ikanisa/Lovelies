@@ -1,3 +1,4 @@
+import { accountCursor, accountPage } from './account-pagination.ts';
 import { asyncFilter, asyncMap } from './async-collections.ts';
 import { ApiError, jsonBody, ok, record, stable, uuid, type Actor, type AppContext } from './types.ts';
 import { assertOperationReceiptAvailable, executeOperation, prepareOperation } from './operations.ts';
@@ -422,10 +423,12 @@ export async function handleSharing(request: Request, ctx: AppContext): Promise<
     if (action === 'inbox' || action === 'requests' || action === 'history')
         return ok((await ctx.db.transaction(async () => {
             (await assertMediaActor(ctx, actor));
-            const rows = (await ctx.db.all<{
-                id: string;
-            }>("SELECT id FROM sharing_requests WHERE " + (action === 'history' ? 'sender_id' : 'recipient_id') + "=? AND source='personal' ORDER BY created_at DESC,id LIMIT 100", actor.accountId));
-            const result = { items: (await asyncMap(rows, async (row) => (await receipt(ctx, actor, row.id)))) };
+            const scope=action==='history'?'sharing.history':'sharing.inbox',column=action==='history'?'sender_id':'recipient_id';
+            const {limit,cursor}=accountPage({ ...payload, limit: payload.limit ?? 100 },actor.accountId,scope);
+            const rows=await ctx.db.all<{id:string;created_at:number}>(`SELECT id,created_at FROM sharing_requests WHERE ${column}=? AND source='personal'
+                AND (? IS NULL OR created_at<? OR (created_at=? AND id>?)) ORDER BY created_at DESC,id ASC LIMIT ?`,actor.accountId,cursor?.created_at??null,cursor?.created_at??null,cursor?.created_at??null,cursor?.id??null,limit+1);
+            const selected=rows.slice(0,limit),total=(await ctx.db.one<{n:number}>(`SELECT count(*) n FROM sharing_requests WHERE ${column}=? AND source='personal'`,actor.accountId))!.n;
+            const result={items:await asyncMap(selected,async row=>receipt(ctx,actor,row.id)),page:{limit,total,next_cursor:rows.length>limit?accountCursor(selected.at(-1)!,actor.accountId,scope):null}};
             (await assertMediaActor(ctx, actor));
             return result;
         })));

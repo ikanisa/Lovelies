@@ -1,3 +1,4 @@
+import { accountCursor, accountQueryPage } from './account-pagination.ts';
 import { ApiError, digest, jsonBody, ok, stable, uuid, type Actor, type AppContext, type Database } from './types.ts';
 import { assertRegisteredActor, executeOperation, prepareOperation } from './operations.ts';
 import { currentAsset, currentPair, protectedRendition } from './gallery.ts';
@@ -62,8 +63,16 @@ async function support(request: Request, ctx: AppContext, actor: Actor, path: st
                     throw new ApiError(404, 'support_request_not_found');
                 return { support_request: row };
             }
-            if (path === '/support/requests')
-                return { support_requests: (await ctx.db.all('SELECT id,subject,status,category,review_outcome,review_notes,revision,created_at,updated_at FROM support_requests WHERE account_id=? ORDER BY created_at DESC,id LIMIT 100', actor.accountId)) };
+            if (path === '/support/requests') {
+                const { limit, cursor } = accountQueryPage(new URL(request.url).searchParams, actor.accountId, 'support', 'invalid_support_page');
+                const rows = await ctx.db.all<{ id: string; created_at: number }>(`SELECT id,subject,status,category,review_outcome,review_notes,revision,created_at,updated_at
+                    FROM support_requests WHERE account_id=? AND (? IS NULL OR created_at<? OR (created_at=? AND id>?))
+                    ORDER BY created_at DESC,id ASC LIMIT ?`, actor.accountId, cursor?.created_at ?? null, cursor?.created_at ?? null, cursor?.created_at ?? null, cursor?.id ?? null, limit + 1);
+                const items = rows.slice(0, limit);
+                const total = (await ctx.db.one<{ n: number }>('SELECT count(*) n FROM support_requests WHERE account_id=?', actor.accountId))!.n;
+                await assertRegisteredActor(ctx, actor);
+                return { support_requests: items, page: { limit, total, next_cursor: rows.length > limit ? accountCursor(items.at(-1)!, actor.accountId, 'support') : null } };
+            }
             (await requireOperator(ctx, actor));
             (await audit(ctx, actor, 'support.admin_list', actor.accountId));
             return { support_requests: (await ctx.db.all('SELECT * FROM support_requests ORDER BY created_at DESC,id LIMIT 100')) };

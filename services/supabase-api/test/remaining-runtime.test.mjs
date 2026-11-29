@@ -68,6 +68,20 @@ test('actual support ownership and revision review survive retired photographer 
   const h=await startHarness({faceVerifier:faceVerifierFixture,consumeQueue:false});try{
     const owner=await enroll(h),peer=await enroll(h),admin=await administrator(h);const support=await h.json('/support/requests',{token:owner.token,body:{subject:'Upload help',details:'Please inspect this account',operation_key:key('support')}},201);
     assert.equal((await h.json('/support/requests',{token:owner.token})).support_requests.length,1);assert.equal((await h.json('/support/requests',{token:peer.token})).support_requests.length,0);await h.json('/support/requests/'+support.id,{token:peer.token},404);await h.json('/admin/support-requests',{token:owner.token},403);
+    const second = await h.json('/support/requests', {token: owner.token, body: {subject: 'Second request', details: 'Another support issue', operation_key: key('support')}}, 201);
+    await h.storage.exec('UPDATE support_requests SET created_at=? WHERE account_id=?', Date.now(), owner.accountId);
+    const ids = [support.id, second.id].sort();
+    const legacy = await h.json('/support/requests', {token: owner.token});
+    assert.deepEqual(legacy.support_requests.map(row => row.id), ids);
+    assert.deepEqual(legacy.page, {limit: 100, total: 2, next_cursor: null});
+    const first = await h.json('/support/requests?limit=1', {token: owner.token});
+    assert.equal(first.support_requests[0].id, ids[0]);
+    const nextPath = '/support/requests?limit=1&cursor=' + first.page.next_cursor;
+    const next = await h.json(nextPath, {token: owner.token});
+    assert.deepEqual(next.support_requests.map(row => row.id), ids.slice(1));
+    assert.deepEqual(next.page, {limit: 1, total: 2, next_cursor: null});
+    assert.equal((await h.json(nextPath, {token: peer.token}, 400)).error.code, 'invalid_cursor');
+    assert.equal((await h.json('/me/notifications?cursor=' + first.page.next_cursor, {token: owner.token}, 400)).error.code, 'invalid_cursor');
     const reviewed=await h.json('/admin/support-requests/'+support.id+'/approve',{token:admin.token,body:{expected_revision:1,review_notes:'Verified account request',operation_key:key('review')}});assert.equal(reviewed.support_request.status,'resolved');await h.json('/admin/support-requests/'+support.id+'/approve',{token:admin.token,body:{expected_revision:1,operation_key:key('stale')}},409);
     for(const path of ['/me/photographer-request','/me/photographer-access/activate','/admin/photographer-requests',`/admin/photographer-requests/${crypto.randomUUID()}/approve`,`/admin/photographer-requests/${crypto.randomUUID()}/reject`]) {
       for(const token of [owner.token,admin.token]) {

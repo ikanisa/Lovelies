@@ -7,6 +7,7 @@ import FoundationNetworking
 // Actual repository, wire parser and private files; all remote/OS effects are
 // declared synthetic. No Keychain, provider, Photos, share target or server runs.
 private final class DownloadSecrets: NativeSecretStore, @unchecked Sendable {
+    let authorityNamespace = "download-fixture-" + UUID().uuidString.lowercased()
     private let lock = NSLock()
     private var slots: [String: Data] = [:]
     var failingSlot: String?
@@ -29,16 +30,19 @@ private enum DownloadFixture {
     static let asset = "00000000-0000-4000-8000-000000000294"
     static let origin = URL(string: "https://download-recovery.invalid")!
     static let bytes = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
-    static func credentials(_ session: String = DownloadFixture.session) throws -> NativeCredentials {
+    static func credentials(in vault: DownloadSecrets, session: String = DownloadFixture.session) throws -> NativeCredentials {
+        let ledger = NativeAuthorityLedger(store: vault, origin: origin)
+        try ledger.restore()
         let claims: WireValue = .object(["sub": .string(account), "jti": .string(session), "auth_method": .string("registered_face"), "exp": .integer(Int(Date().timeIntervalSince1970) + 900)])
         return try NativeCredentials(.object(["access_token": .string("fixture." + (try claims.encoded()).base64URL + ".fixture"), "refresh_token": .string("synthetic-download-refresh-" + session),
-            "account_id": .string(account), "auth_method": .string("registered_face"), "expires_in": .integer(900), "roles": .strings(["user"])]))
+            "account_id": .string(account), "auth_method": .string("registered_face"), "expires_in": .integer(900), "roles": .strings(["user"]),
+            "_lovelies_local_authority_generation": .integer(ledger.clock.snapshot())]))
     }
     static func photo() throws -> NativePhoto {
         try NativePhoto(.object(["id": .string(asset), "title": .string("Synthetic photo"), "media_source": .string("personal"), "version": .string("source-v1")]))
     }
     static func audience(_ eligible: Bool) -> WireValue {
-        .object(["protocol": .string(NativeAudienceProjection.protocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
+        .object(["protocol": .string(NativeAudienceProjection.legacyProtocolName), "policy_version": .string(NativeAudienceProjection.policy), "account_id": .string(account),
             "audience": .object(["age_band": .string("18_plus"), "status": .string(eligible ? "eligible" : "suspended"), "version": .integer(eligible ? 1 : 2), "policy_version": .string(NativeAudienceProjection.policy), "next_review_at": .null]),
             "guardian_request": .null, "capabilities": .object(["face_authentication": .bool(eligible), "photo_matching": .bool(eligible), "photo_processing": .bool(eligible)])])
     }
@@ -127,7 +131,7 @@ private struct DownloadHarness {
     static func make() throws -> Self {
         let vault = DownloadSecrets(), root = FileManager.default.temporaryDirectory.appendingPathComponent("lovelies-download-test-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        try vault.write("credentials", data: JSONEncoder().encode(DownloadFixture.credentials()))
+        try vault.write("credentials", data: JSONEncoder().encode(DownloadFixture.credentials(in: vault)))
         return .init(vault: vault, transport: DownloadTransport(vault), root: root)
     }
     func cleanup() { try? FileManager.default.removeItem(at: root) } // Only this newly created fixture tree.
@@ -266,7 +270,7 @@ private struct DownloadHarness {
             await repo.clearSession()
             try require(try h.journal().operations.last!.stagingRetired, "logout removes only known staged bytes and retains metadata")
             try await fails("old prepared bytes cannot trigger Photos after logout") { _ = try await repo.beginDownloadEffect(prepared) }
-            try h.vault.write("credentials", data: JSONEncoder().encode(DownloadFixture.credentials(DownloadFixture.renewed)))
+            try h.vault.write("credentials", data: JSONEncoder().encode(DownloadFixture.credentials(in: h.vault, session: DownloadFixture.renewed)))
             let renewed = h.repository(); _ = try await renewed.bootstrap()
             let phase = try await renewed.downloadStatus(key: key); try require(phase == .staged, "renewed own-account session may inspect historical issuance")
             try await fails("renewed session cannot redeem original content") { _ = try await renewed.prepareDownload(photo, purpose: .photos) }

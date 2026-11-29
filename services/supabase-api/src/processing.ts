@@ -1,3 +1,5 @@
+import { assertUploadBudget, assertPhotoAttemptBudget } from './upload-budgets.ts';
+import { hasOutboxExaminationColumns, requireQueueAdmission } from './queue-admission.ts';
 import { UploadBodyReader, UPLOAD_BODY_SOURCE_TOTAL_MS, UPLOAD_MAX_SOURCE_BYTES } from './upload-body.ts';
 import { HOSTED_AUTH_MODEL } from './hosted-face-auth.ts';
 import { audienceContext, assertAudienceCapability } from './audience.ts';
@@ -268,6 +270,7 @@ async function reserve(request: Request, ctx: AppContext, actor: Actor): Promise
         (await assertMediaActor(ctx, actor));
         if (!(await hasConsent(ctx, actor.accountId, 'photo_processing')))
             throw new ApiError(403, 'processing_consent_required');
+        await assertUploadBudget(ctx, actor.accountId, size);
         const objectKey = `source/${actor.accountId}/${id}/${version}`;
         (await ctx.db.run(`INSERT INTO assets(id,owner_id,source,batch_id,status,object_key,content_type,byte_size,version,title,captured_at,created_at)
       VALUES(?,?,?,?,'uploading',?,?,?,?,?,?,?)`, id, actor.accountId, source, batch, objectKey, type, size, version, payload.title ?? null, captured, ctx.now()));
@@ -399,6 +402,7 @@ async function complete(request: Request, ctx: AppContext, actor: Actor, id: str
         }
         if (!['uploaded', 'failed'].includes(asset.status) || !asset.checksum_sha256)
             throw new ApiError(409, 'upload_incomplete');
+        await assertPhotoAttemptBudget(ctx, actor.accountId);
         const model = ctx.env.PHOTO_MODEL_VERSION!;
         const profiles = (await profilesForCapture(ctx, actor.accountId, model));
         const attempt = crypto.randomUUID();
@@ -414,14 +418,31 @@ async function complete(request: Request, ctx: AppContext, actor: Actor, id: str
     return ok(response, response.status === 'processing' ? 202 : 200);
 }
 export async function flushPhotoOutbox(ctx: AppContext): Promise<void> {
-    const jobs = (await ctx.db.all<{
-        id: string;
-        attempt_id: string;
-    }>(`SELECT id,attempt_id FROM photo_job_outbox WHERE status='pending' ORDER BY created_at,id LIMIT 20`));
+    const examined = await hasOutboxExaminationColumns(ctx.db);
+    const jobs = await ctx.db.transaction(async () => {
+        if (!examined) return ctx.db.all<{id:string;attempt_id:string}>("SELECT id,attempt_id FROM photo_job_outbox WHERE status='pending' ORDER BY created_at,id LIMIT 20");
+        const rows = await ctx.db.all<{ id: string; attempt_id: string }>(
+            `SELECT id,attempt_id FROM photo_job_outbox WHERE status='pending'
+             AND (last_examined_at IS NULL OR last_examined_at<=?)
+             ORDER BY coalesce(last_examined_at,0),created_at,id LIMIT 20`, ctx.now() - 60000);
+        // Advance examination independently of successful dispatch so a stopped
+        // queue job cannot monopolize every maintenance invocation.
+        for (const row of rows)
+            await ctx.db.run("UPDATE photo_job_outbox SET last_examined_at=? WHERE id=? AND status='pending'", ctx.now(), row.id);
+        return rows;
+    });
+    let firstError: unknown;
     for (const job of jobs) {
-        await ctx.env.PHOTO_JOBS.send({ category: 'photo', payload: { attempt_id: job.attempt_id } });
-        (await ctx.db.transaction(async () => (await ctx.db.run(`UPDATE photo_job_outbox SET status='dispatched',dispatched_at=? WHERE id=? AND status='pending'`, ctx.now(), job.id))));
+        try {
+            const receipt = await ctx.env.PHOTO_JOBS.send({ category: 'photo', payload: { attempt_id: job.attempt_id } });
+            requireQueueAdmission(receipt);
+            if (receipt?.admission === 'terminal')
+                await ctx.db.run("UPDATE photo_job_outbox SET status='settled' WHERE id=? AND status='pending'", job.id);
+            else
+                await ctx.db.run(`UPDATE photo_job_outbox SET status='dispatched',dispatched_at=? WHERE id=? AND status='pending'`, ctx.now(), job.id);
+        } catch (error) { firstError ??= error; }
     }
+    if (firstError) throw firstError;
 }
 async function attemptActor(ctx: AppContext, attempt: Attempt): Promise<Actor> {
     const session = (await ctx.db.one<any>(`SELECT s.*,a.roles_json FROM sessions s JOIN accounts a ON a.id=s.account_id

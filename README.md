@@ -34,6 +34,10 @@ Apply reviewed migrations and provision private buckets separately. `/health`
 checks the actual schema, and `/ready` additionally checks required bindings.
 Those probes do not establish provider, model, device or operational acceptance.
 
+## Source and local qualification
+
+The application, clients and services in this repository are developed together on `main`. The hosted API uses the database lineage described in [the schema reconciliation record](docs/release/schema-lineage-reconciliation.md). Operator tools for rehearsing a self-hosted installation live under [deploy/local-supabase](deploy/local-supabase/README.md).
+
 ## Review
 
 Run from this folder:
@@ -66,11 +70,9 @@ adb shell am start -n com.lovelies.memories/com.lovelies.frontend.preview.MainAc
 
 Open `ios/Lovelies.xcodeproj` in full Xcode, select the `Lovelies` scheme and an iPhone simulator, then run. The target requires iOS 17 or later. Device installation also requires a signing team.
 
-Xcode27.1 and the iPhoneOS27.1 SDK are installed. The earlier unsigned Debug build
-passed before this readiness slice; the changed app requires combined build and
-runtime verification. Simulator initialization has an observed memory error.
-The existing bundle is `com.lovelies.memories`; signing and actual store-update
-qualification remain required.
+The November 29 consolidation built the Debug simulator test target. The existing
+bundle ID is `com.lovelies.memories`. Signing and in-place store-update
+qualification use the existing application's signing lineage.
 
 ## Native live behavior
 

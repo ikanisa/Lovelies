@@ -35,3 +35,35 @@ export function internalEndpointPolicy(value: string | undefined): InternalEndpo
     }
     return Object.freeze({ trustedHttpOrigins: Object.freeze([...new Set(origins)]) });
 }
+
+export function publicApiBase(value: string, environment = 'production'): string {
+    const url = exactUrl(value);
+    const development = ['test', 'development', 'local'].includes(environment);
+    if (url.protocol !== 'https:' && !(development && url.protocol === 'http:' && loopback.has(url.hostname)))
+        throw new Error('Public API HTTPS required');
+    if (!/^\/functions\/v1\/lovelies-api\/?$/.test(url.pathname))
+        throw new Error('Public API base must end in /functions/v1/lovelies-api');
+    return url.origin + '/functions/v1/lovelies-api';
+}
+
+export type DatabaseTlsPolicy = Readonly<{
+    mode?: 'verify-full' | 'disable-internal';
+    trustedPlaintextHosts?: readonly string[];
+}>;
+export function databaseTlsConfiguration(value: string, rootCertificate?: string, policy: DatabaseTlsPolicy = {}):
+    false | 'verify-full' | { rejectUnauthorized: true; ca: string; servername: string } {
+    const url = new URL(value);
+    if (!['postgres:', 'postgresql:'].includes(url.protocol) || url.hash)
+        throw new Error('PostgreSQL URL required');
+    for (const name of url.searchParams.keys())
+        if (/^(ssl|sslmode|sslcert|sslkey|sslrootcert|sslpassword)$/i.test(name))
+            throw new Error('Configure PostgreSQL TLS with the explicit TLS policy');
+    if (policy.mode !== undefined && !['verify-full', 'disable-internal'].includes(policy.mode))
+        throw new Error('Unsupported PostgreSQL TLS mode');
+    if (policy.mode === 'disable-internal') {
+        if (rootCertificate || !new Set(policy.trustedPlaintextHosts ?? []).has(url.hostname))
+            throw new Error('Plaintext PostgreSQL requires an explicitly trusted host and no CA');
+        return false;
+    }
+    return rootCertificate ? { rejectUnauthorized: true, ca: rootCertificate, servername: url.hostname.replace(/^\[|\]$/g, '') } : 'verify-full';
+}

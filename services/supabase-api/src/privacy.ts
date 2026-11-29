@@ -1,3 +1,4 @@
+import { hasOutboxExaminationColumns, requireQueueAdmission } from './queue-admission.ts';
 import { audiencePrivacyRows, eraseAudienceSubject, prepareDeletionAudienceRetirement, revokeAudienceAuthority } from './audience.ts';
 import { nextCleanupIntents } from './cleanup-scan.ts';
 import { ApiError, digest, jsonBody, ok, record, stable, uuid, type Actor, type AppContext } from './types.ts';
@@ -1014,11 +1015,17 @@ export async function flushPrivacyCleanup(ctx: AppContext): Promise<void> {
     await ctx.db.run("UPDATE privacy_deletion_status_receipts SET expires_at=(SELECT coalesce(r.completed_at,r.reviewed_at)+? FROM privacy_requests r WHERE r.id=request_id) WHERE request_id IN(SELECT id FROM privacy_requests WHERE request_type='delete' AND status IN('completed','rejected','cancelled') AND coalesce(completed_at,reviewed_at) IS NOT NULL)", deletionReceiptTtl);
     (await ctx.db.transaction(async () => (await ctx.db.run("DELETE FROM privacy_deletion_status_receipts WHERE request_id IN(SELECT d.request_id FROM privacy_deletion_status_receipts d JOIN privacy_requests r ON r.id=d.request_id WHERE (d.expires_at<=? AND r.status IN('completed','rejected','cancelled')) OR d.revoked_at IS NOT NULL LIMIT 100)", ctx.now()))));
     (await ctx.db.transaction(async () => (await ctx.db.run("UPDATE privacy_requests SET status='cancelled',failure_code='privacy_request_expired' WHERE request_type<>'delete' AND expires_at<=? AND status IN('pending_approval','approved','queued') AND metadata_erased_at IS NULL", ctx.now()))));
-    for (const row of (await ctx.db.all<{
-        id: string;
-        entity_id: string;
-        payload_json: string;
-    }>("SELECT id,entity_id,payload_json FROM outbox WHERE category='privacy' AND delivered_at IS NULL AND cancelled_at IS NULL ORDER BY created_at,id LIMIT 25"))) {
+    const examined = await hasOutboxExaminationColumns(ctx.db);
+    const dispatches = await ctx.db.transaction(async () => {
+        if (!examined) return ctx.db.all<{id:string;entity_id:string;payload_json:string}>("SELECT id,entity_id,payload_json FROM outbox WHERE category='privacy' AND delivered_at IS NULL AND cancelled_at IS NULL ORDER BY created_at,id LIMIT 25");
+        const rows = await ctx.db.all<{id:string;entity_id:string;payload_json:string}>(
+          "SELECT id,entity_id,payload_json FROM outbox WHERE category='privacy' AND delivered_at IS NULL AND cancelled_at IS NULL AND (last_examined_at IS NULL OR last_examined_at<=?) ORDER BY coalesce(last_examined_at,0),created_at,id LIMIT 25",ctx.now()-60000);
+        for(const row of rows) await ctx.db.run('UPDATE outbox SET last_examined_at=? WHERE id=? AND delivered_at IS NULL AND cancelled_at IS NULL',ctx.now(),row.id);
+        return rows;
+    });
+    let dispatchError:unknown;
+    for (const row of dispatches) {
+      try {
         const request = (await currentRequest(ctx, row.entity_id));
         if (!['queued', 'processing', 'failed'].includes(request.status) || request.request_type !== 'delete' && request.expires_at <= ctx.now()) {
             (await ctx.db.run("UPDATE outbox SET cancelled_at=?,payload_json='{}' WHERE id=?", ctx.now(), row.id));
@@ -1028,8 +1035,9 @@ export async function flushPrivacyCleanup(ctx: AppContext): Promise<void> {
         exact(payload, ['request_id']);
         if (uuid(payload.request_id) !== request.id)
             throw new ApiError(500, 'privacy_outbox_invalid');
-        await ctx.env.PHOTO_JOBS.send({ category: 'privacy', payload: { request_id: request.id } });
+        requireQueueAdmission(await ctx.env.PHOTO_JOBS.send({ category: 'privacy', payload: { request_id: request.id } }));
         (await ctx.db.transaction(async () => (await ctx.db.run('UPDATE outbox SET delivered_at=? WHERE id=? AND cancelled_at IS NULL', ctx.now(), row.id))));
+      } catch(error) { dispatchError ??= error; }
     }
     (await ctx.db.transaction(async () => {
         for (const row of (await ctx.db.all<{
@@ -1048,14 +1056,19 @@ export async function flushPrivacyCleanup(ctx: AppContext): Promise<void> {
         }
         catch { /* Durable intent survives for the next alarm. */ }
     }
-    for (const row of (await ctx.db.all<{
-        id: string;
-    }>("SELECT id FROM privacy_requests WHERE status IN('processing','failed') AND (lease_until IS NULL OR lease_until<=?) AND (expires_at>? OR request_type='delete') ORDER BY created_at,id LIMIT 10", ctx.now(), ctx.now()))) {
+    const recoveries = await ctx.db.transaction(async()=>{
+        if (!examined) return ctx.db.all<{id:string}>("SELECT id FROM privacy_requests WHERE status IN('processing','failed') AND (lease_until IS NULL OR lease_until<=?) AND (expires_at>? OR request_type='delete') ORDER BY created_at,id LIMIT 10",ctx.now(),ctx.now());
+        const rows=await ctx.db.all<{id:string}>("SELECT id FROM privacy_requests WHERE status IN('processing','failed') AND (lease_until IS NULL OR lease_until<=?) AND (expires_at>? OR request_type='delete') AND (last_recovery_scan_at IS NULL OR last_recovery_scan_at<=?) ORDER BY coalesce(last_recovery_scan_at,0),created_at,id LIMIT 10",ctx.now(),ctx.now(),ctx.now()-60000);
+        for(const row of rows) await ctx.db.run('UPDATE privacy_requests SET last_recovery_scan_at=? WHERE id=?',ctx.now(),row.id);
+        return rows;
+    });
+    for (const row of recoveries) {
         try {
             await processPrivacyJob({ request_id: row.id }, ctx);
         }
         catch { /* Preserve the recorded failure. */ }
     }
+    if(dispatchError) throw dispatchError;
 }
 async function retrieveExport(request: Request, ctx: AppContext): Promise<Response> {
     // A capability is additionally account/session bound; it never substitutes for

@@ -7,7 +7,7 @@ import org.junit.Test
 class ManagedSignupBoundaryTest {
     private val url="https://fixture.invalid/functions/v1/lovelies-api"
     private val key="e263d27a-a911-45d4-ac34-41a1a4a883f6"
-    private class Vault : RepositoryVault {
+    private class Vault : TestAuthorityVault() {
         var key: String?=null
         var writable=true
         override fun load(): WireObject=emptyMap()

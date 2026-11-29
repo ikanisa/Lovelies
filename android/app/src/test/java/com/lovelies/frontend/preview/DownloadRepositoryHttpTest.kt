@@ -20,7 +20,7 @@ import javax.crypto.spec.GCMParameterSpec
 /** Explicit local-handler lane. Ordinary JVM tests skip it. Requires real
  * org.json at runtime; no mock transport, live store or native Photos effect. */
 class DownloadRepositoryHttpTest {
-    private class ScratchVault: RepositoryVault,AutoCloseable {
+    private class ScratchVault: TestAuthorityVault(),AutoCloseable {
         private val root=Files.createTempDirectory("lovelies-download-http-",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         private val key=KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         private val owned=mutableSetOf<Path>()
@@ -63,7 +63,7 @@ class DownloadRepositoryHttpTest {
         val uri=java.net.URI(origin)
         require(uri.host in setOf("localhost","127.0.0.1")) { "HTTP qualification requires an owned loopback handler" }
         val account=NativeProtocol.id(required("account_id"));val session=NativeProtocol.id(required("session_id"));val device=NativeProtocol.id(required("device_id"))
-        val actor=LiveCredentials(account,required("access_token"),required("refresh_token"),"registered_face",required("session_expires_ms").toLong(),emptyMap())
+        val actor=LiveCredentials(account,required("access_token"),required("refresh_token"),"registered_face",required("session_expires_ms").toLong(),mapOf("access_token" to required("access_token"),"refresh_token" to required("refresh_token"),"auth_method" to "registered_face"))
         val asset=NativeProtocol.id(required("asset_id"));val version=required("source_version")
         val photo=LivePhoto(asset,version,"received","personal","Owned HTTP fixture",1,1)
         ScratchVault().use { vault ->

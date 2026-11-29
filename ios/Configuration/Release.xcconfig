@@ -10,6 +10,8 @@ LOVELIES_API_ORIGIN = https:/$()/ltqfplqevxztlswlzexn.supabase.co/functions/v1/l
 LOVELIES_LINK_HOST = lovelies.ikanisa.com
 
 // Public app-policy URLs are supplied only after content/hosting qualification.
+// The app target's Release Policy URLs phase fails the processed artifact when
+// any value is absent/invalid. Debug simulator development remains available.
 LOVELIES_PRIVACY_POLICY_URL =
 LOVELIES_TERMS_URL =
 LOVELIES_SUPPORT_URL =

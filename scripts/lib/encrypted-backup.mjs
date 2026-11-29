@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import {PassThrough,Transform,Writable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import path from 'node:path';
+import {assertNoBackupProcessHolds,backupControllerIdentity} from './backup-process.mjs';
 
 export const PROJECT='ltqfplqevxztlswlzexn';
 export const BACKUP_TTL=7*86400000;
@@ -49,11 +50,13 @@ async function regular(file){
 async function locked(directory,work,{create=true}={}){
   await backupDirectory(directory,{create});
   const name=path.join(directory,'.lovelies-backup.lock');
-  const handle=await fs.open(name,'wx',0o600),run=randomUUID();
+  const lease=JSON.stringify({...await backupControllerIdentity(),run_id:randomUUID()});
+  const handle=await fs.open(name,'wx',0o600);
   let identity,initialized=false,problem,value,failed=false;
   try{
-    await handle.writeFile(JSON.stringify({protocol:'lovelies-backup-lease-v1',run_id:run,pid:process.pid}));
+    await handle.writeFile(lease);
     await handle.sync();await syncDirectory(directory);identity=await handle.stat();initialized=true;
+    await assertNoBackupProcessHolds(directory);
     value=await work();
   }catch(error){failed=true;problem=error;}
   try{
@@ -62,7 +65,7 @@ async function locked(directory,work,{create=true}={}){
     if(initialized&&!problem?.backupOutcomeUnknown){
       const current=await regular(name);
       if(current.dev!==identity.dev||current.ino!==identity.ino||
-          (await fs.readFile(name,'utf8'))!==JSON.stringify({protocol:'lovelies-backup-lease-v1',run_id:run,pid:process.pid}))
+          (await fs.readFile(name,'utf8'))!==lease)
         throw fail('backup_lease_reconciliation_required');
       await fs.unlink(name);await syncDirectory(directory);
     }

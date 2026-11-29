@@ -52,10 +52,16 @@ export function migrationLineages() {
   const common = load(mainCommit, manifest.common);
   assert.deepEqual(load(candidateCommit, manifest.common), common);
   const main = load(mainCommit, manifest.main);
-  const candidate = load(candidateCommit, manifest.candidate, 'source-history/2026-11-01/supabase/migrations');
+  const candidate = load(candidateCommit, manifest.candidate, 'services/supabase-api/test/consolidation/migrations');
   return {
     common,
     main: { original: main, bridge: renumber(candidate, 16), version: 15 },
     candidate: { original: candidate, bridge: renumber(main, 20), version: 19 },
   };
+}
+
+/** The historical v19 chain for testing its original migrations and upgrade path. */
+export function historicalProductMigrations() {
+  const { common, candidate } = migrationLineages();
+  return new Map([...common, ...candidate.original].map(({ file, sql }) => [file, sql]));
 }

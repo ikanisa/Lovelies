@@ -89,13 +89,13 @@ class PushOperationRecoveryTest {
             f.flow().run();assertEquals(owner==account && registeredDevice==device,f.events.contains("remove"));assertFalse(f.events.contains("register"))
         }
     }
-    private class Disk(initial: WireObject): RepositoryVault {
+    private class Disk(initial: WireObject): TestAuthorityVault() {
         var value=initial;var beforeSave: ((WireObject)->Unit)?=null;var afterSave: ((WireObject)->Unit)?=null
         override fun load()=value
         override fun save(value: WireObject) { beforeSave?.invoke(value);this.value=value.toMap();afterSave?.invoke(value) }
     }
     private inner class RepositoryFixture(initial: WireObject=emptyMap(),pending: PendingIntent?=null) {
-        val session=LiveCredentials(account,"synthetic-session","synthetic-refresh","registered_face",Long.MAX_VALUE/2,emptyMap())
+        val session=LiveCredentials(account,"synthetic-session","synthetic-refresh","registered_face",Long.MAX_VALUE/2,mapOf("access_token" to "synthetic-session","refresh_token" to "synthetic-refresh","auth_method" to "registered_face"))
         val disk=Disk(initial+mapOf("device" to mapOf("account" to account,"alias" to "synthetic-alias","handle" to "synthetic-handle","device" to device))+
             (pending?.let { mapOf("pending" to it.wire()) } ?: emptyMap()))
         val requests=mutableListOf<String>();var lookupUnknown=false;var lookupActive: Boolean?=null;var loseDispatchReply=false;var duringLookup: (()->Unit)?=null;var beforeWrite: (()->Unit)?=null
@@ -177,7 +177,7 @@ class PushOperationRecoveryTest {
         assertNotNull(f.repo.saved("push_operation_uncertainty"));assertFalse(f.requests.contains("/me/push-devices"))
         f.disk.afterSave=null;f.repo.remember("unrelated_draft","preserved")
         val original=PushOperation.retained(f.disk.value,origin)!!
-        val restarted=RepositoryFixture(f.disk.value);restarted.ready();restarted.lookupUnknown=true
+        val restarted=RepositoryFixture(f.disk.value);restarted.disk.saveAuthority(requireNotNull(f.disk.loadAuthority()));restarted.ready();restarted.lookupUnknown=true
         failure("push_operation_requires_status") { runBlocking { restarted.repo.recoverPushOperation(device){} } }
         assertEquals(original,PushOperation.retained(restarted.disk.value,origin));assertEquals("preserved",restarted.disk.value["unrelated_draft"])
         assertFalse(restarted.requests.contains("/me/push-devices"))
