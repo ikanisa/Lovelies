@@ -69,8 +69,8 @@ async function missingObjectEnvelope(response:Response,signal?:AbortSignal):Prom
 export class SupabasePrivateBucket implements PrivateBucket {
   private readonly base:string;
   constructor(projectUrl:string,private readonly secret:string,private readonly bucket:string,private readonly fetcher:typeof fetch=fetch,private readonly effects?:RestoreStorageEffects,policy:InternalEndpointPolicy={}){
-    const url=internalEndpoint(projectUrl,policy);
-    this.base=url.origin+'/storage/v1';
+    try { this.base=internalEndpoint(projectUrl,policy).origin+'/storage/v1'; }
+    catch { throw new Error('HTTPS Storage required'); }
     if(!/^[a-z0-9-]+$/.test(bucket)||!secret)throw new Error('Storage configuration missing');
   }
   private path(key:string):string {

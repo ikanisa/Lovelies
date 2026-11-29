@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image, ImageEnhance, ImageOps
 import pytest
 
+from pictured_ml_face import matching_core, vector_matching
 from pictured_ml_face.models import CandidateEmbedding, MatchRequest, PhotoProcessRequest
 from pictured_ml_face.pipeline import FacePipeline
 
@@ -197,7 +198,7 @@ def _distance(left: Any, right: Any) -> float:
     return float(1 - np.clip(np.dot(np.asarray(left, dtype=np.float64), np.asarray(right, dtype=np.float64)), -1, 1))
 
 
-def task_decisions(engine: Any) -> dict[str, Any]:
+def task_decisions(engine: Any, *, check_batch_ranking: bool = False) -> dict[str, Any]:
     refs = {slot: [run_photo(engine, sample(f"{slot}-{i}")).faces[0].embedding for i in range(3)] for slot in ("A", "B")}
     result: dict[str, Any] = {}
     for slot in ("A", "B"):
@@ -224,7 +225,15 @@ def task_decisions(engine: Any) -> dict[str, Any]:
         faces = run_photo(engine, sample(fixture_id)).faces
         decisions = []
         for index, face in enumerate(faces):
-            decision = engine.match_face(MatchRequest(event_id="compatibility-engineering", detected_face_id=str(index), embedding=face.embedding, candidates=candidates))
+            request = MatchRequest(event_id="compatibility-engineering", detected_face_id=str(index), embedding=face.embedding, candidates=candidates)
+            decision = engine.match_face(request)
+            if check_batch_ranking:
+                ranked = vector_matching.rank_candidate_distances(request)
+                assert len(ranked) == 2 and ranked[0][1].user_id != ranked[1][1].user_id
+                assert decision.score == pytest.approx(max(0.0, 1.0 - ranked[0][0]), abs=1e-6)
+                assert decision.margin == pytest.approx(ranked[1][0] - ranked[0][0], abs=1e-6)
+                if decision.user_id is not None:
+                    assert (ranked[0][1].user_id, ranked[0][1].face_profile_id) == (decision.user_id, decision.face_profile_id)
             decisions.append({"candidate_fixture": decision.user_id, "numeric_decision": str(decision.numeric_decision.value), "transport_decision": str(decision.decision.value), "score": decision.score, "margin": decision.margin, "threshold": decision.threshold})
         photo_decisions[fixture_id] = sorted(decisions, key=lambda row: str(row["candidate_fixture"]))
     result["photo_decisions"] = photo_decisions
@@ -264,9 +273,16 @@ def test_original_reference_sources_and_model_bytes_are_frozen():
         "services/ml-face/models/face_detection_yunet_2023mar.onnx",
         "services/ml-face/models/face_recognition_sface_2021dec.onnx",
     )
-    recorded = {entry["path"]: entry["sha256"] for entry in FIXTURE_CONTRACT["source_bindings"]}
+    # The manifest retains the names and hashes from its recorded Git commit.
+    # The public matching module now delegates single-request decisions to this exact source.
+    moved = {"services/ml-face/src/pictured_ml_face/vector_matching.py": Path(matching_core.__file__).resolve()}
+    assert vector_matching.match_candidates is matching_core.match_candidates
+    assert vector_matching.rank_face_candidates is matching_core.rank_face_candidates
+    recorded = {entry["path"]: entry for entry in FIXTURE_CONTRACT["source_bindings"]}
     for path in required:
-        assert hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == recorded[path], path
+        content = moved.get(path, ROOT / path).read_bytes()
+        assert len(content) == recorded[path]["bytes"], path
+        assert hashlib.sha256(content).hexdigest() == recorded[path]["sha256"], path
 
 
 def test_engineering_three_still_inputs_are_distinct_encodings_of_tracked_sources():
@@ -289,7 +305,8 @@ def test_actual_engine_numerical_geometry_quality_parity(pipelines, fixture_id):
 
 
 def test_actual_engine_preserves_authentication_and_distinct_identity_photo_decisions(pipelines):
-    old, new = (task_decisions(engine) for engine in pipelines)
+    old = task_decisions(pipelines[0])
+    new = task_decisions(pipelines[1], check_batch_ranking=True)
     for slot in ("A", "B"):
         for key in ("registration_accepted", "returning_accepted", "replacement_accepted", "wrong_face_accepted"):
             assert old[slot][key] == new[slot][key], (slot, key)
@@ -383,7 +400,8 @@ def test_legacy_template_is_not_relabelled_by_engineering_parity(pipelines):
 def write_report(destination: Path) -> None:
     original, consumer = real_pipelines()
     rows = [parity(original, consumer, sample(fixture_id))[0] for fixture_id in ALL_FIXTURES]
-    original_decisions, consumer_decisions = task_decisions(original), task_decisions(consumer)
+    original_decisions = task_decisions(original)
+    consumer_decisions = task_decisions(consumer, check_batch_ranking=True)
     identity = consumer.identity
     if hasattr(identity, "model_dump"):
         identity = identity.model_dump()
@@ -400,6 +418,8 @@ def write_report(destination: Path) -> None:
                 "services/ml-face/src/lovelies_ml_face/engine.py",
                 "services/ml-face/src/lovelies_ml_face/app.py",
                 "services/ml-face/src/lovelies_ml_face/service_auth.py",
+                "services/ml-face/src/pictured_ml_face/matching_core.py",
+                "services/ml-face/src/pictured_ml_face/vector_matching.py",
                 "services/ml-face/models/manifest.json",
             )
         },

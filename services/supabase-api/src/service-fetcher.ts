@@ -4,6 +4,7 @@ import {INFERENCE_LIMITS,INFERENCE_REPLY_BYTES} from './inference-contract.ts';
 import { internalEndpoint, type InternalEndpointPolicy } from './endpoint-configuration.ts';
 
 interface BodyLimits {requestBytes:number;responseBytes:number;}
+const privateServiceConfigurationError = 'Private service requires a pinned HTTPS URL, bounded timeout/body and secret';
 
 // Error and late-reply teardown is best effort. A synchronous throw, rejected
 // promise or never-settling cancel must not replace the existing decision.
@@ -17,11 +18,12 @@ export class AuthenticatedService implements ServiceFetcher {
   private readonly base:URL;
   constructor(url:string,private readonly token:string,private readonly fetcher:typeof fetch=fetch,private readonly timeoutMs=55_000,
     private readonly limits:BodyLimits={requestBytes:INFERENCE_LIMITS.photo_body_bytes,responseBytes:INFERENCE_REPLY_BYTES},private readonly effects?:RestoreServiceEffects,policy:InternalEndpointPolicy={}){
-    this.base=internalEndpoint(url,policy,true);
+    try { this.base=internalEndpoint(url,policy,true); }
+    catch { throw new Error(privateServiceConfigurationError); }
     if(token.length<32||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>55_000||
       !Number.isSafeInteger(limits.requestBytes)||limits.requestBytes<1||limits.requestBytes>INFERENCE_LIMITS.photo_body_bytes||
       !Number.isSafeInteger(limits.responseBytes)||limits.responseBytes<1||limits.responseBytes>INFERENCE_REPLY_BYTES)
-      throw new Error('Private service requires a pinned HTTPS URL, bounded timeout/body and secret');
+      throw new Error(privateServiceConfigurationError);
   }
   async fetch(input:Request|string|URL,init?:RequestInit):Promise<Response>{
     const source=input instanceof Request?new Request(input,init):new Request(input,init);

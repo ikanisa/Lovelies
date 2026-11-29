@@ -92,7 +92,8 @@ class OpenFacePipeline:
             consumer_files = (
                 "lovelies_ml_face/engine.py", "lovelies_ml_face/app.py",
                 "lovelies_ml_face/native_identity.py",
-                "pictured_ml_face/vector_matching.py", "pictured_ml_face/embedding_contract.py",
+                "pictured_ml_face/matching_core.py", "pictured_ml_face/vector_matching.py",
+                "pictured_ml_face/embedding_contract.py",
                 "pictured_ml_face/models.py",
             )
             contract = {
