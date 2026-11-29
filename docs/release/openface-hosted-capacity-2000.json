@@ -1,0 +1,279 @@
+{
+  "schema": "lovelies-hosted-gallery-capacity/1",
+  "verified_at_utc": "2026-11-29T14:34:01.499675+00:00",
+  "result": "passed",
+  "method": "The Lovelies signup and returning sign-ins used different hash-pinned synthetic mannequin JPEGs. Each clean software client generated a new guest session and key pair. Each returning client sent one signed JPEG through the hosted app API and checked its authenticated profile and entitlements. Timings cover sending the signed identify/complete request through reading the complete HTTP response. They exclude guest initialization, challenge creation, the independent gallery observations and the subsequent session checks.",
+  "fixtures": {
+    "mannequin.jpg": {
+      "bytes": 17496,
+      "sha256": "ad650b10b168f75a2f99fdf300ac034ba6f4f8c64b31ba06c56af308e9ea2e8c"
+    },
+    "mannequin-returning.jpg": {
+      "bytes": 12477,
+      "sha256": "08ba23e54e17c01282fda0c43319dd225949b2451a16709ce5a34d9f8ebc9a07"
+    }
+  },
+  "staging": {
+    "endpoint": "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-openface-staging",
+    "gateway": "https://openface-engine-staging.ikanisa.workers.dev",
+    "deployed_api": {
+      "slug": "lovelies-openface-staging",
+      "version": 7,
+      "bundle_sha256": "b9d4582891ffa935ef3cc1620e609f743751ef06a58563445247a5bf9e6db4e2"
+    },
+    "database": "lovelies_openface_stage",
+    "schema_version": 15,
+    "gallery_composition": "1,999 distinct synthetic non-person references registered in the encrypted hosted authentication gallery plus one Lovelies account enrolled through the normal app and inference path. Background fixture entries exercised storage and search, and did not create Lovelies accounts.",
+    "gallery_before_app_signup": {
+      "at_utc": "2026-11-29T14:29:24.043030+00:00",
+      "ready": true,
+      "auth_profiles": 1999,
+      "match_profiles": 0,
+      "model": "opencv-yunet-sface-2021dec-v1",
+      "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907"
+    },
+    "original_account": {
+      "account_sha256": "8f9e3170fb2571f0cb9690b5d03232f3209d906eebb9bd2a34a04a8b4b75d6ca",
+      "profile_sha256": "b24d8a04be9839213a6f66aa0fd7e4c1504ba6cb64bfe23d0997e590a16fb794",
+      "profile_revision_sha256": "7a23f747dcd51f41c2a1d96f68ecd2c361525a41e197e9fed9025b57a9686340",
+      "saved_name_sha256": "eedca55365eb866025bb1fab023468e5aaf973d83d0346f05e341fea78527295",
+      "roles_sha256": "cec35d191f4a2ca2e8d72e0d763c69a3ab0876b05292f7accca6d7511ab9baf0",
+      "entitlements_sha256": "4e90402e7c66cb0279ef3a489f7b041231f662f47227665d59a1f086ae314931"
+    },
+    "signup_capture_submissions": 1,
+    "successful_fresh_logins": 2,
+    "sign_in_samples": [
+      {
+        "index": 1,
+        "challenge_sha256": "c728409568cc4ec700427121b0a75dae668c3df740746598ff470be284e2e056",
+        "capture_posts": 1,
+        "complete_start_utc": "2026-11-29T14:31:29.602Z",
+        "complete_end_utc": "2026-11-29T14:31:42.373Z",
+        "complete_round_trip_ms": 12785.606,
+        "guest_account_sha256": "edd9e54ef2d9f43a1690eb7dfa63440a46f247b0177d71302ab0ca6253a57741",
+        "new_device_sha256": "652d5618f0f249cb5e320af3ba6bad0b8039945fa0b44beb4850a3807466ac21",
+        "account_sha256": "8f9e3170fb2571f0cb9690b5d03232f3209d906eebb9bd2a34a04a8b4b75d6ca",
+        "profile_sha256": "b24d8a04be9839213a6f66aa0fd7e4c1504ba6cb64bfe23d0997e590a16fb794",
+        "profile_revision_sha256": "7a23f747dcd51f41c2a1d96f68ecd2c361525a41e197e9fed9025b57a9686340",
+        "saved_name_equal": true,
+        "roles_equal": true,
+        "entitlements_equal": true,
+        "session_refreshed": true,
+        "prior_guest_revoked": true,
+        "before": {
+          "auth_profiles": 2000,
+          "match_profiles": 0,
+          "model": "opencv-yunet-sface-2021dec-v1",
+          "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+          "observed_at_ms": 1795962689601,
+          "readback": {
+            "method": "GET",
+            "path": "/v1/apps/lovelies/health/ready",
+            "http_status": 200,
+            "credential_role": "tenant_admin",
+            "transport": "direct_https",
+            "requested_at_ms": 1795962688850
+          }
+        },
+        "after": {
+          "auth_profiles": 2000,
+          "match_profiles": 0,
+          "model": "opencv-yunet-sface-2021dec-v1",
+          "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+          "observed_at_ms": 1795962703144,
+          "readback": {
+            "method": "GET",
+            "path": "/v1/apps/lovelies/health/ready",
+            "http_status": 200,
+            "credential_role": "tenant_admin",
+            "transport": "direct_https",
+            "requested_at_ms": 1795962702374
+          }
+        }
+      },
+      {
+        "index": 2,
+        "challenge_sha256": "54f54fec5fd78c82d6f027bb788a36fd6d4036453d4eda477f2fd2234dbb9325",
+        "capture_posts": 1,
+        "complete_start_utc": "2026-11-29T14:32:24.087Z",
+        "complete_end_utc": "2026-11-29T14:32:36.037Z",
+        "complete_round_trip_ms": 11950.693,
+        "guest_account_sha256": "7c1bee35985398ab2517014df585efc367151ce0d7711c15ec428d221d79a8de",
+        "new_device_sha256": "28e4c1228295a0ea394f93b873b429f717b9e223f69b8eb64ed68e837973abb8",
+        "account_sha256": "8f9e3170fb2571f0cb9690b5d03232f3209d906eebb9bd2a34a04a8b4b75d6ca",
+        "profile_sha256": "b24d8a04be9839213a6f66aa0fd7e4c1504ba6cb64bfe23d0997e590a16fb794",
+        "profile_revision_sha256": "7a23f747dcd51f41c2a1d96f68ecd2c361525a41e197e9fed9025b57a9686340",
+        "saved_name_equal": true,
+        "roles_equal": true,
+        "entitlements_equal": true,
+        "session_refreshed": true,
+        "prior_guest_revoked": true,
+        "before": {
+          "auth_profiles": 2000,
+          "match_profiles": 0,
+          "model": "opencv-yunet-sface-2021dec-v1",
+          "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+          "observed_at_ms": 1795962744086,
+          "readback": {
+            "method": "GET",
+            "path": "/v1/apps/lovelies/health/ready",
+            "http_status": 200,
+            "credential_role": "tenant_admin",
+            "transport": "direct_https",
+            "requested_at_ms": 1795962743361
+          }
+        },
+        "after": {
+          "auth_profiles": 2000,
+          "match_profiles": 0,
+          "model": "opencv-yunet-sface-2021dec-v1",
+          "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+          "observed_at_ms": 1795962756787,
+          "readback": {
+            "method": "GET",
+            "path": "/v1/apps/lovelies/health/ready",
+            "http_status": 200,
+            "credential_role": "tenant_admin",
+            "transport": "direct_https",
+            "requested_at_ms": 1795962756038
+          }
+        }
+      }
+    ],
+    "app_checks": {
+      "original_account_profile_and_revision": true,
+      "saved_profile_name_restored": true,
+      "same_roles_and_entitlements": true,
+      "returning_session_refreshed": true,
+      "new_device_and_session": true,
+      "old_guest_revoked": true,
+      "signed_owner_withdrawal": true,
+      "withdrawn_session_rejected": true,
+      "withdrawn_return_denied": true
+    },
+    "withdrawn_login_capture_submissions": 1,
+    "database_proof": {
+      "method": "Read-only query against the hosted staging database, scoped to the enrollment challenge and original guest account. Identifiers below are SHA-256 commitments.",
+      "active_read_utc": "2026-11-29T14:30:21.327790+00:00",
+      "active_binding": {
+        "status": "active",
+        "challenge_sha256": "9256722880f5c06ed7bf10f574010cd08b180bb62d676aa890bfbaf1ee3b986a",
+        "owner_sha256": "8f9e3170fb2571f0cb9690b5d03232f3209d906eebb9bd2a34a04a8b4b75d6ca",
+        "profile_sha256": "b24d8a04be9839213a6f66aa0fd7e4c1504ba6cb64bfe23d0997e590a16fb794",
+        "subject_sha256": "b611fc42e95f8ab5364dfb675900fbd53616ae09d055986807e8173240779465"
+      },
+      "retired_read_utc": "2026-11-29T14:34:01.499675+00:00",
+      "retired_binding": {
+        "status": "retired",
+        "challenge_sha256": "9256722880f5c06ed7bf10f574010cd08b180bb62d676aa890bfbaf1ee3b986a",
+        "account_unlinked": true,
+        "face_record_erased": true,
+        "withdraw_acknowledged": true
+      },
+      "final_app_enrollments": {
+        "active": 0,
+        "pending": 0
+      },
+      "temporary_query_function_removal": {
+        "at_utc": "2026-11-29T14:34:17.166658+00:00",
+        "supabase_management_readback_http": 404
+      }
+    }
+  },
+  "production": {
+    "endpoint": "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-api",
+    "started_at_utc": "2026-11-29T14:12:55.968Z",
+    "finished_at_utc": "2026-11-29T14:15:08.625Z",
+    "api_version": 4,
+    "api_bundle_sha256": "1dd51d9937d6c262c8fa0d4e6bbcb35b263bfc1036c729c8dc3961fe8598270f",
+    "schema_version": 15,
+    "capture_policy": {
+      "http": 200,
+      "liveness_required": false,
+      "policy_version": "registered-face-opencv-v1",
+      "required_captures": 1
+    },
+    "auth_profiles_before_enroll": 0,
+    "scope": "Single run-owned enrollment in the existing public Lovelies tenant. The 2,000-reference test used the hosted staging tenant.",
+    "checks": {
+      "original_account_profile_and_revision": true,
+      "saved_profile_name_restored": true,
+      "same_roles_and_entitlements": true,
+      "returning_session_refreshed": true,
+      "new_device_and_session": true,
+      "old_guest_revoked": true,
+      "signed_owner_withdrawal": true,
+      "withdrawn_session_rejected": true,
+      "withdrawn_return_denied": true,
+      "input": "two_hash_pinned_mannequin_captures",
+      "signup": "one_signed_capture",
+      "returning": "new_guest_new_key_one_signed_capture",
+      "status": "passed"
+    },
+    "measurements": [
+      {
+        "kind": "enroll",
+        "at_utc": "2026-11-29T14:13:09.168Z",
+        "http": 200,
+        "submitted_bytes": 17496,
+        "response_bytes": 1007,
+        "complete_http_ms": 17709.24
+      },
+      {
+        "kind": "identify",
+        "at_utc": "2026-11-29T14:13:50.194Z",
+        "http": 200,
+        "submitted_bytes": 12477,
+        "response_bytes": 1007,
+        "complete_http_ms": 8735.52
+      },
+      {
+        "kind": "identify",
+        "at_utc": "2026-11-29T14:14:59.273Z",
+        "http": 401,
+        "submitted_bytes": 12477,
+        "response_bytes": 40,
+        "complete_http_ms": 9348.3
+      }
+    ],
+    "final_readback": {
+      "observed_utc": "2026-11-29T14:16:05.742461+00:00",
+      "maintenance": {
+        "http": 200,
+        "reconciled": true
+      },
+      "binding": [
+        {
+          "status": "retired",
+          "engine_acknowledged": true,
+          "face_record_erased": true,
+          "account_unlinked": true,
+          "consent_unlinked": true,
+          "profile_unlinked": true
+        }
+      ],
+      "engine": {
+        "http": 200,
+        "ready": true,
+        "auth_profiles": 0,
+        "match_profiles": 0,
+        "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+        "model": "opencv-yunet-sface-2021dec-v1"
+      },
+      "app": {
+        "http": 200,
+        "service": "lovelies-supabase-api",
+        "database_ready": true,
+        "status": "ok",
+        "schema_version": 15,
+        "liveness_required": false,
+        "inference_ready": true,
+        "missing": []
+      }
+    }
+  },
+  "test_client_sha256": {
+    "hosted-openface-journey.mjs": "bd58c427c5f99c5785535d6c749db9500c780680d3165d0c9560ae70b283d8a3",
+    "hosted-openface-gallery-observer.mjs": "ea4f1fcd3126a4616364aa702b2abe077c77689f729689f61d7d5ce3d912bf28"
+  }
+}

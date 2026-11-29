@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import {access, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {access, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
+import {createServer} from 'node:http';
+import {startGalleryObserver} from './hosted-openface-gallery-observer.mjs';
 import {createHandler,normalizedRequest} from '../src/index.ts';
 import {maintainHostedFaces} from '../src/hosted-face-database.ts';
 import {ApiError} from '../src/types.ts';
@@ -173,4 +175,93 @@ test('production smoke uses the real normal router locally and only its initial 
       assert.equal(records.some(r=>r.event==='signed_withdrawal_applied'),['none','foreign_return'].includes(fault));
     }finally{await h.close();await rm(dir,{recursive:true,force:true});}
   });
+});
+
+test('a private observer brackets each real Lovelies client HTTP completion and a failed count triggers known-owner cleanup',
+  {skip:!available && 'set OPENFACE_QUALIFICATION_FIXTURES to the pinned captures'},async t=>{
+  for(const phase of ['success','bad_before','bad_after','hold_cancelled'])await t.test(phase,async()=>{
+    const h=await startHarness({consumeQueue:false,vars:{HOSTED_OPENFACE:syntheticEngine()}});
+    const dir=await mkdtemp(join(tmpdir(),'gobs-')),socket=join(dir,'g.sock'),keyFile=join(dir,'admin');
+    const key='local-scoped-gallery-admin-'+crypto.randomUUID(),events=[],requests=[],completes=[];
+    const prev=process.env.LOVELIES_OPENFACE_PILOT_ACCESS;process.env.LOVELIES_OPENFACE_PILOT_ACCESS='x'.repeat(43);
+    const engineOrigin='https://openface-engine-staging.ikanisa.workers.dev';
+    let upstream,observer,readyRequests=0;
+    try{
+      await h.engine.exec(await readFile(migration,'utf8'));const handle=createHandler(h.app);
+      await writeFile(keyFile,JSON.stringify({admin:key,origin:engineOrigin,app:'lovelies'}),{mode:0o600});
+      // A loopback read-only test service stands in for the authenticated engine readiness API.
+      // Only hosted runs can provide evidence of an actual 2,000-subject engine gallery.
+      upstream=createServer(async(req,res)=>{
+        assert.equal(req.url,'/v1/apps/lovelies/health/ready');assert.equal(req.method,'GET');
+        assert.equal(req.headers.authorization,'Bearer '+key);
+        const appLinks=await h.db.one("SELECT count(*) active FROM hosted_face_enrollments WHERE status='active'");
+        const current=++readyRequests;
+        const mismatch=phase==='bad_before'&&current===2||phase==='bad_after'&&current===3;
+        res.setHeader('Content-Type','application/json');
+        res.end(JSON.stringify({ready:true,auth_profiles:1999+appLinks.active-(mismatch?1:0),match_profiles:13,model:'fixture-model',fingerprint:'2'.repeat(64)}));
+      });
+      await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
+      observer=await startGalleryObserver({socket,origin:engineOrigin,adminFile:keyFile,relay:'http://127.0.0.1:'+upstream.address().port,
+        report(event){events.push(event);if(event.event==='gallery_hold_ready'){
+          assert.equal(requests.filter(p=>p.includes('/identify/')).length,0);
+          setImmediate(()=>phase==='hold_cancelled'?void observer.close():observer.resume());
+        }}});
+      const local=async(url,init)=>{
+        assert.ok(url.startsWith(stage+'/'));const route=url.slice(stage.length);requests.push(route);
+        const req=new Request('http://qualified-stage.test'+route,init);
+        assert.equal(req.headers.get('x-lovelies-pilot-access'),'x'.repeat(43));
+        assert.notEqual(req.headers.get('authorization'),'Bearer '+key);
+        if(/\/auth\/face\/identify\/[^/]+\/complete$/.test(route))completes.push(route);
+        return handle(req);
+      };
+      const args=['--lovelies-api',stage,'--policy',h.env.FACE_AUTH_POLICY_VERSION,'--fixtures',fixtures,'--gallery-observer',socket,
+        '--fresh-logins','2','--hold-after-enroll'];
+      if(phase==='success'){
+        const result=await runHostedJourney(args,local);
+        assert.equal(result.enrollment_complete_posts,1);assert.equal(result.successful_fresh_logins,2);assert.equal(result.withdrawn_negative_complete_posts,1);
+        assert.equal(new Set(completes).size,3);
+        assert.equal(result.operator_hold_observation.auth_profiles,2000);
+        assert.ok(result.operator_hold_observation.released_at_ms>=result.operator_hold_observation.observed_at_ms);
+        const [one,two]=result.fresh_login_samples;
+        assert.notEqual(one.guest_account_sha256,two.guest_account_sha256);
+        assert.notEqual(one.new_device_sha256,two.new_device_sha256);assert.notEqual(one.challenge_sha256,two.challenge_sha256);
+        for(const sample of [one,two]){
+          assert.equal(sample.account_sha256,result.original.account_sha256);assert.equal(sample.profile_sha256,result.original.profile_sha256);
+          assert.equal(sample.profile_revision_sha256,result.original.profile_revision_sha256);
+          assert.equal(sample.capture_posts,1);assert.ok(sample.complete_round_trip_ms>0);
+          assert.equal(sample.before.auth_profiles,2000);assert.equal(sample.after.auth_profiles,2000);
+          assert.equal(sample.before.readback.path,'/v1/apps/lovelies/health/ready');assert.equal(sample.after.readback.http_status,200);
+          assert.equal(sample.before.readback.transport,'operator_loopback_service_binding');
+          assert.equal(sample.before.match_profiles,13);assert.equal(sample.after.challenge_sha256,sample.challenge_sha256);
+          assert.ok(sample.before.observed_at_ms<=Date.parse(sample.complete_start_utc)&&Date.parse(sample.complete_end_utc)<=sample.after.observed_at_ms);
+          assert.ok(sample.saved_name_equal&&sample.roles_equal&&sample.entitlements_equal&&sample.session_refreshed&&sample.prior_guest_revoked);
+        }
+        assert.equal(result.signed_owner_withdrawal,true);assert.equal(readyRequests,5);
+      }else{
+        await assert.rejects(runHostedJourney(args,local),phase==='hold_cancelled'?/gallery_observation_unavailable/:/gallery_count_mismatch/);
+        assert.equal(completes.length,phase==='bad_after'?1:0);
+      }
+      assert.equal((await h.db.one("SELECT count(*) active FROM hosted_face_enrollments WHERE status='active'")).active,0);
+      const files=(await readdir(dir)).filter(name=>name.endsWith('.jsonl'));
+      assert.equal(files.length,1);
+      const receipt=await readFile(join(dir,files[0]),'utf8');
+      assert.ok(!receipt.includes(key)&&!JSON.stringify(events).includes(key));assert.ok(receipt.includes('signed_withdrawal_applied'));
+      if(phase==='bad_after')assert.ok(receipt.includes('identify_complete_unbracketed'));
+    }finally{
+      if(prev===undefined)delete process.env.LOVELIES_OPENFACE_PILOT_ACCESS;else process.env.LOVELIES_OPENFACE_PILOT_ACCESS=prev;
+      await observer?.close();if(upstream)await new Promise(resolve=>upstream.close(resolve));await h.close();await rm(dir,{recursive:true,force:true});
+    }
+  });
+});
+
+test('gallery modes reject undersized samples, unscoped destinations and loose operator-file permissions',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'gops-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'admin');await writeFile(file,'a'.repeat(43),{mode:0o644});const socket=join(dir,'f.sock');
+  const origin='https://openface-engine-staging.ikanisa.workers.dev';
+  await assert.rejects(startGalleryObserver({socket,origin,adminFile:file}),/private_admin_file/);
+  await assert.rejects(startGalleryObserver({socket,origin:origin+'/x',adminFile:file}),/fixed_lovelies_engine_origin/);
+  await assert.rejects(startGalleryObserver({socket,origin,adminFile:file,relay:'https://example.invalid'}),/invalid_observer_service_binding/);
+  await assert.rejects(runHostedJourney(['--lovelies-api',stage,'--gallery-observer',socket,'--fresh-logins','1'],unexpected),/invalid_fresh_login_count/);
+  await assert.rejects(runHostedJourney(['--gallery-observer',socket],unexpected),/normal_hosted_gallery_journey_required/);
+  await assert.rejects(runHostedJourney(['--hold-after-enroll'],unexpected),/gallery_observer_required_for_hold/);
 });
