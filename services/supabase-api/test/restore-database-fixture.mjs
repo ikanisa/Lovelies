@@ -29,7 +29,12 @@ const asBackend = async (engine, callback) => {
   try { return await callback(); } finally { await engine.exec('RESET ROLE'); }
 };
 const rawRows = async (h, sql, values = []) => numberRows((await h.engine.query(sql, values)).rows);
-const privateRows = (h, sql, values = []) => asBackend(h.engine, () => rawRows(h, sql, values));
+const privateRows = (h, sql, values = []) => asBackend(h.engine, async () => {
+  if (h.app?.productSchema !== 19) return rawRows(h, sql, values);
+  await h.engine.query("SELECT set_config('lovelies.restore_replay','on',false)");
+  try{return await rawRows(h,sql,values);}
+  finally{await h.engine.exec('RESET lovelies.restore_replay');}
+});
 const rowCount = async (h, table) => Number((await privateRows(h, 'SELECT count(*) AS n FROM lovelies_private.' + table))[0].n);
 const controlRow = async h => (await privateRows(h, 'SELECT * FROM lovelies_private.restore_control WHERE singleton=1'))[0] ?? null;
 
@@ -39,7 +44,7 @@ async function installMarker(h, marker, operationId = null, planHash = null) {
     VALUES(1,$1,$2,$3,$4,$5,$6,$7,$8,$9)
     ON CONFLICT(singleton) DO UPDATE SET project_id=excluded.project_id,database_id=excluded.database_id,
       incarnation_id=excluded.incarnation_id,checkpoint_revision=excluded.checkpoint_revision,checkpoint_hash=excluded.checkpoint_hash,
-      journal_sequence=excluded.journal_sequence,journal_hash=excluded.journal_hash,last_operation_id=excluded.last_operation_id,last_plan_hash=excluded.last_plan_hash,last_disposition=NULL,last_receipt_hash=NULL`,
+      journal_sequence=excluded.journal_sequence,journal_hash=excluded.journal_hash,last_operation_id=excluded.last_operation_id,last_plan_hash=excluded.last_plan_hash${h.app?.productSchema === 19 ? "" : ",last_disposition=NULL,last_receipt_hash=NULL"}`,
   [RESTORE_PROJECT_ID, marker.database_id, marker.incarnation_id, marker.checkpoint.revision, marker.checkpoint.hash,
     marker.cursor.sequence, marker.cursor.hash, operationId, planHash]));
 }
@@ -99,10 +104,27 @@ function databaseConnection(h, trace, faults) {
 
 async function fixture(t, { seed = true, harness = {} } = {}) {
   const h = await startHarness({ consumeQueue: false,...harness }), trace = [], faults = {}, storage = new MemoryStorage();
-  let db;
-  t.after(async () => { try { await db?.close(); } finally { await h.close(); } });
+  if(h.app.productSchema===19){
+    // Test data is seeded through h.db. The independent f.db retains its real writer fence.
+    const seedTransaction=h.db.transaction.bind(h.db);
+    h.db.transaction=(callback,intent)=>seedTransaction(async restore=>{
+      await h.db.one("SELECT set_config('lovelies.restore_replay','on',true)");
+      return callback(restore);
+    },intent);
+  }
+  // Every extra PostgreSQL pool must finish before h.close() drops its database.
+  const clients = [h];
+  const own = client => { clients.push(client); return client; };
+  const openConnection = (trace = [], faults = {}) => own(databaseConnection(h, trace, faults));
+  t.after(async () => {
+    const failures = [];
+    for (const client of clients.toReversed()) {
+      try { await client.close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, 'Restore fixture cleanup failed');
+  });
   const version = Number((await privateRows(h, 'SELECT max(version) AS n FROM lovelies_private.schema_versions'))[0].n);
-  assert.equal(version, 15);
+  assert.equal(version, harness.productSchema ?? 15);
   assert.equal(await rowCount(h, 'restore_control'), 0, 'default harness must never seed serving admission');
   let tick = 1_000;
   const rawJournal = async (path, body) => handleOperationRequest(new Request('https://journal.invalid' + path, {
@@ -126,18 +148,18 @@ async function fixture(t, { seed = true, harness = {} } = {}) {
     if (lost?.stage === 'after') { await result.body?.cancel(); throw Error('synthetic_journal_reply_lost'); }
     return result;
   } });
-  db = new PostgresDatabase(databaseConnection(h, trace, faults), new RestoreDatabaseFence(journal,h.env));
+  const db = own(new PostgresDatabase(databaseConnection(h, trace, faults), new RestoreDatabaseFence(journal,h.env,harness.productSchema)));
   const queue = new PostgresJobQueue(db, () => 10_000);
   h.env.PHOTO_JOBS = queue;
   const context = { ...h.app, db };
   trace.length = 0;
-  return { h, db, journal, storage, marker, trace, faults, queue, context, rawJournal };
+  return { h, db, journal, storage, marker, trace, faults, queue, context, rawJournal, openConnection };
 }
 
 const intent = (events = []) => ({ operation_id: randomUUID(), input_hash: digest('synthetic-logical-operation'), allocations: { id_0: randomUUID() }, events });
 const insertAccount = (db, id, name = 'Synthetic account') => db.run('INSERT INTO accounts(id,name,created_at) VALUES(?,?,?)', id, name, 1_000);
 async function seedAccount(h, id = randomUUID()) {
-  await asBackend(h.engine, () => h.engine.query('INSERT INTO lovelies_private.accounts(id,name,created_at) VALUES($1,$2,$3)', [id, 'Preserved synthetic account', 1_000]));
+  await privateRows(h,'INSERT INTO lovelies_private.accounts(id,name,created_at) VALUES($1,$2,$3)',[id,'Preserved synthetic account',1_000]);
   return id;
 }
 const userSql = trace => trace.filter(value => value.kind === 'sql' && !/^(SET TRANSACTION READ ONLY|SELECT set_config\('lovelies\.writer_protocol','2',true\)|SELECT\s+to_regclass\('lovelies_private\.restore_(?:recovered_operations|transaction_facts)'\)|SELECT pg_advisory_xact_lock\(|SET LOCAL ROLE |SET LOCAL search_path |SELECT project_id,database_id,incarnation_id,checkpoint_revision,checkpoint_hash,journal_sequence,journal_hash,last_operation_id,last_plan_hash,last_disposition,last_receipt_hash FROM restore_control WHERE singleton=1|UPDATE restore_control SET)/.test(value.sql));

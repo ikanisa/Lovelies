@@ -1,7 +1,8 @@
 import { accountCursor, accountPage } from './account-pagination.ts';
 import { asyncFilter, asyncMap } from './async-collections.ts';
 import { ApiError, jsonBody, ok, record, stable, uuid, type Actor, type AppContext } from './types.ts';
-import { assertOperationReceiptAvailable, executeOperation, prepareOperation } from './operations.ts';
+import { assertOperatorOperationCapability } from './operator-capabilities.ts';
+import { assertGenericOperationNotRecovered, assertOperationNotRecovered, assertOperationReceiptAvailable, executeOperation, prepareOperation } from './operations.ts';
 import { enqueueNotification } from './notifications.ts';
 import { assertMediaActor, assetMetadata, availableGrant, currentAsset, currentPair, eligibleBindings, galleryAction, idList, mediaSource, protectedRendition, sameBinding, sourceAllowed, type MatchBinding, type MediaSource, type Asset } from './gallery.ts';
 const PROTOCOL = 'reviewed-sharing-v1';
@@ -327,6 +328,7 @@ async function requestDecisionOperation(payload: Record<string, unknown>, ctx: A
     const key = payload.operation_key;
     return ctx.db.read(async () => {
         await assertMediaActor(ctx, actor);
+        await assertOperationNotRecovered(ctx,actor.accountId,'personal',key);
         const row = await ctx.db.one<{ action: string; payload_hash: string; payload_json: string; response_json: string }>(
             'SELECT action,payload_hash,payload_json,response_json FROM operations WHERE actor_id=? AND source=? AND operation_key=?', actor.accountId, 'personal', key);
         if (!row) {
@@ -394,31 +396,36 @@ export async function handleSharing(request: Request, ctx: AppContext): Promise<
             (await assertMediaActor(ctx, actor));
             if (typeof payload.operation_key !== 'string' || payload.operation_key.length < 8 || payload.operation_key.length > 200)
                 throw new ApiError(400, 'invalid_operation_key');
-            const rows = (await ctx.db.all<{
-                action: string;
-                payload_json: string;
-                response_json: string;
-                source: string;
-            }>('SELECT action,payload_json,response_json,source FROM operations WHERE actor_id=? AND operation_key=?', actor.accountId, payload.operation_key));
-            // A store receipt needs its typed, input-bound recovery contract.
-            // Do not release an unvalidated row or a definitive retired/conflict
-            // result through this generic route, including mixed-source keys.
-            if (rows.some(row=>row.source==='media.download.sign.v2'||row.action==='download.sign'||row.action==='download.sign.v2'))
-                throw new ApiError(503,'download_operation_outcome_unresolved');
-            if (rows.some(row => row.source === 'store' || row.action === 'store.apple' || row.action === 'store.google'))
-                throw new ApiError(503, 'store_operation_receipt_unavailable');
-            if(await ctx.db.one('SELECT operation_id FROM download_v2_operations WHERE account_id=? AND operation_key=?',actor.accountId,payload.operation_key))
-                throw new ApiError(503,'download_operation_outcome_unresolved');
-            if (rows.length > 1)
-                throw new ApiError(409, 'operation_source_ambiguous');
-            if (!rows.length)
-                return { status: 'unknown' };
-            assertOperationReceiptAvailable(rows[0]);
-            const stored = JSON.parse(rows[0].response_json);
-            const result = rows[0].action === 'sharing.commit' && stored.status !== 'changed' && stored.preview_id
-                ? (await outcome(ctx, actor, stored.preview_id, payload.operation_key)) : stored;
-            (await assertMediaActor(ctx, actor));
-            return result;
+            try {
+                const rows = (await ctx.db.all<{
+                    action: string;
+                    payload_json: string;
+                    response_json: string;
+                    source: string;
+                }>('SELECT action,payload_json,response_json,source FROM operations WHERE actor_id=? AND operation_key=?', actor.accountId, payload.operation_key));
+                // A store receipt needs its typed, input-bound recovery contract.
+                // Do not release an unvalidated row or a definitive retired/conflict
+                // result through this generic route, including mixed-source keys.
+                if (rows.some(row=>row.source==='media.download.sign.v2'||row.action==='download.sign'||row.action==='download.sign.v2'))
+                    throw new ApiError(503,'download_operation_outcome_unresolved');
+                if (rows.some(row => row.source === 'store' || row.action === 'store.apple' || row.action === 'store.google'))
+                    throw new ApiError(503, 'store_operation_receipt_unavailable');
+                if(ctx.productSchema!==19 && await ctx.db.one('SELECT operation_id FROM download_v2_operations WHERE account_id=? AND operation_key=?',actor.accountId,payload.operation_key))
+                    throw new ApiError(503,'download_operation_outcome_unresolved');
+                await assertGenericOperationNotRecovered(ctx,actor.accountId,payload.operation_key,rows.map(row=>row.source));
+                if(ctx.productSchema===19)for(const row of rows)await assertOperatorOperationCapability(ctx,actor,row.action,row.source);
+                if (rows.length > 1)
+                    throw new ApiError(409, 'operation_source_ambiguous');
+                if (!rows.length)
+                    return { status: 'unknown' };
+                assertOperationReceiptAvailable(rows[0]);
+                const stored = JSON.parse(rows[0].response_json);
+                const result = rows[0].action === 'sharing.commit' && stored.status !== 'changed' && stored.preview_id
+                    ? (await outcome(ctx, actor, stored.preview_id, payload.operation_key)) : stored;
+                return result;
+            } finally {
+                await assertMediaActor(ctx, actor);
+            }
         })));
     if (action === 'inbox' || action === 'requests' || action === 'history')
         return ok((await ctx.db.transaction(async () => {

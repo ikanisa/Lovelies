@@ -1,7 +1,8 @@
 import { accountRoles } from './auth.ts';
 import { retireDownloadEvidence } from './download-v2-persistence.ts';
 import { ApiError, digest, jsonBody, ok, record, stable, uuid, type Actor, type AppContext, type Database } from './types.ts';
-import { assertOperationReceiptAvailable, assertRegisteredActor, executeOperation, prepareOperation, retiredOperationInput, retiredOperationResponse, type PreparedOperation } from './operations.ts';
+import { assertOperationNotRecovered, assertOperationReceiptAvailable, assertRegisteredActor, assertRestoreOperationAvailable, executeOperation, prepareOperation, retiredOperationInput, retiredOperationResponse, type PreparedOperation } from './operations.ts';
+import { restoreOperationID } from './restore-transaction.ts';
 import { parseMediaAuthority, protectedRendition, type Asset, type MediaAuthority } from './gallery.ts';
 import { mediaHeld } from './operators.ts';
 import { enqueueNotification } from './notifications.ts';
@@ -355,7 +356,14 @@ async function replayStoreOperation(ctx: AppContext, actor: Actor, raw: Prepared
     await assertRegisteredActor(ctx, actor);
     try {
         const row = await storedStoreOperation(ctx, actor, raw.key);
-        if (!row) { await assertRegisteredActor(ctx, actor); return null; }
+        if (!row) {
+            // An accepted prepare can have a terminal negative outcome without
+            // a business receipt. Reject its original key inside this admitted,
+            // currently authorized read, before another verifier/ack dispatch.
+            await assertRestoreOperationAvailable(ctx, await restoreOperationID(actor.accountId, redacted.source, redacted.key), redacted.hash);
+            await assertRegisteredActor(ctx, actor);
+            return null;
+        }
         // Bind even a row classified as conflict or retired to final admission.
         guard.remember(raw.key, row);
         const checked = await checkedStoreOperation(ctx, actor, raw, redacted, token, row);
@@ -382,6 +390,7 @@ async function storeOperationReceipt(request: Request, ctx: AppContext, actor: A
     return ok(await ctx.db.read(async () => {
         await assertRegisteredActor(ctx, actor);
         try {
+            await assertOperationNotRecovered(ctx,actor.accountId,'store',key);
             const operation = await ctx.db.one<{action:string;payload_hash:string;payload_json:string;response_json:string}>(
                 "SELECT action,payload_hash,payload_json,response_json FROM operations WHERE actor_id=? AND source='store' AND operation_key=?", actor.accountId, key);
             await assertRegisteredActor(ctx, actor);
@@ -684,13 +693,13 @@ export async function handleEntitlements(request: Request, ctx: AppContext): Pro
     })));
 }
 export async function entitlementPrivacyRows(ctx: AppContext, subject: string): Promise<Record<string, unknown>> {
-    const rows = { subscriptions: (await ctx.db.all('SELECT provider,product_id,billing_environment,active,starts_at,expires_at,observed_at FROM store_subscriptions WHERE account_id=? ORDER BY starts_at,id LIMIT 25001', subject)), download_issuance: (await ctx.db.all('SELECT operation_key,asset_id,disposition,retired_at FROM download_v2_operations WHERE account_id=? ORDER BY operation_key LIMIT 25001',subject)), store_transactions: (await ctx.db.all('SELECT provider,transaction_id,billing_environment,product_id,starts_at,expires_at,active,financial_eligible FROM store_transactions WHERE account_id=? ORDER BY starts_at,id LIMIT 25001', subject)), downloads: (await ctx.db.all('SELECT asset_id,created_at,financial_eligible FROM download_records WHERE account_id=? ORDER BY created_at,id LIMIT 25001', subject)) };
+    const rows = { subscriptions: (await ctx.db.all('SELECT provider,product_id,billing_environment,active,starts_at,expires_at,observed_at FROM store_subscriptions WHERE account_id=? ORDER BY starts_at,id LIMIT 25001', subject)), download_issuance: ctx.productSchema===19 ? [] : (await ctx.db.all('SELECT operation_key,asset_id,disposition,retired_at FROM download_v2_operations WHERE account_id=? ORDER BY operation_key LIMIT 25001',subject)), store_transactions: (await ctx.db.all('SELECT provider,transaction_id,billing_environment,product_id,starts_at,expires_at,active,financial_eligible FROM store_transactions WHERE account_id=? ORDER BY starts_at,id LIMIT 25001', subject)), downloads: (await ctx.db.all('SELECT asset_id,created_at,financial_eligible FROM download_records WHERE account_id=? ORDER BY created_at,id LIMIT 25001', subject)) };
     if (Object.values(rows).some(items => items.length > 25000))
         throw new ApiError(413, 'privacy_export_too_large');
     return rows;
 }
 export async function eraseEntitlementSubject(db: Database, subject: string, ctx?: AppContext): Promise<void> {
-    if(ctx)await retireDownloadEvidence(ctx,subject);
+    if(ctx){if(ctx.productSchema!==19)await retireDownloadEvidence(ctx,subject);}
     else if(await db.one('SELECT operation_id FROM download_v2_operations WHERE account_id=? OR asset_id IN(SELECT id FROM assets WHERE owner_id=?) LIMIT 1',subject,subject))throw new ApiError(503,'download_operation_outcome_unresolved');
     (await db.run('DELETE FROM download_tickets WHERE account_id=? OR asset_id IN(SELECT id FROM assets WHERE owner_id=?)', subject, subject));
     (await db.run('DELETE FROM download_records WHERE asset_id IN(SELECT id FROM assets WHERE owner_id=?)', subject));

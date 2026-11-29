@@ -2,8 +2,9 @@ import type { RestoreTransactionScope } from './restore-transaction.ts';
 import type { RestoreOperationRecord } from './restore-journal.ts';
 
 export type Binding = string | number | null | ArrayBuffer;
-export type InvocationAuthorityOutcomeCode = 'store_operation_outcome_unresolved' | 'privacy_export_grant_outcome_unresolved' | 'download_operation_outcome_unresolved';
+export type InvocationAuthorityOutcomeCode = 'store_operation_outcome_unresolved' | 'privacy_export_grant_outcome_unresolved' | 'download_operation_outcome_unresolved' | 'queue_repair_outcome_unresolved' | 'audience_operation_outcome_unresolved';
 export interface Database {
+    inTransaction?(): boolean;
     invocation<T>(callback: () => T | Promise<T>): Promise<T>;
     /** Opt-in authority for one active invocation; the caller retains ownership
      * of its exact actor and a synchronous expiry check. */
@@ -51,6 +52,11 @@ export interface SupabaseEnv {
     UPLOAD_MAX_INFLIGHT?:string; UPLOAD_MAX_RESERVED_SOURCE_BYTES?:string; UPLOAD_MAX_DAILY_SOURCE_BYTES?:string;
     UPLOAD_MAX_DAILY_RESERVATIONS?:string; PHOTO_MAX_DAILY_ATTEMPTS?:string;
     HOSTED_OPENFACE?: import('./hosted-openface-client.ts').HostedOpenFace;
+    MANAGED_AUTH?: import('./managed-auth-provider.ts').ManagedAuthProvider;
+    MANAGED_AUTH_ENCRYPTION_KEY?: string;
+    PUSH_PROVIDER_GENERATION?: string;
+    PUSH_LEDGER_ID?: string;
+    PUSH_LEDGER_BOOTSTRAP_ID?: string;
     PHOTOS: PrivateBucket; QUARANTINE: PrivateBucket; PRIVACY_EXPORTS: PrivateBucket;
     PHOTO_JOBS: {send(body:unknown):Promise<QueueAdmission | void>};
     FACE_AUTH_VERIFIER?: ServiceFetcher; PHOTO_PROCESSOR?: PhotoProcessorFetcher;
@@ -76,6 +82,7 @@ export type Actor = {
     authMethod: "anonymous" | "registered_face";
 };
 export type AppContext = {
+    readonly productSchema?: 19;
     db: Database;
     env: SupabaseEnv;
     now: () => number;

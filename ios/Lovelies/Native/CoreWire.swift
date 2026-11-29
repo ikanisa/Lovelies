@@ -569,7 +569,7 @@ struct NativeAudienceDecision: Equatable, Sendable {
     let policyVersion: String?, source: String?, ruleVersion: String?, territory: String?
     let declaredAt: Date?, nextReviewAt: Date?, reviewRequired: Bool, legacyReceipt: Bool
     var ageBand: NativeAgeBand { atLeast13 == nil ? .unknown : atLeast13 == false ? .under13 : guardianRequired == true ? .teen : .adult }
-    init(_ wire: WireValue, legacyReceipt: Bool = false) throws {
+    init(_ wire: WireValue, legacyReceipt: Bool = false, signedLegacyDevice: Bool = false) throws {
         self.legacyReceipt = legacyReceipt
         if legacyReceipt {
             try NativeAudienceProjection.keys(wire, ["age_band", "status", "version", "policy_version", "next_review_at"])
@@ -603,8 +603,14 @@ struct NativeAudienceDecision: Equatable, Sendable {
             }
             if !legacyReceipt {
                 guard ["self_declaration", "independent_review", "legacy_declaration"].contains(source ?? ""),
-                      ruleVersion == "audience-13-plus-guardian-v1", territory == "global", let declaredAt, let nextReviewAt,
-                      nextReviewAt > declaredAt, nextReviewAt.timeIntervalSince(declaredAt) <= 365 * 24 * 60 * 60 else { throw NativeAPIError.invalidResponse }
+                      ruleVersion == "audience-13-plus-guardian-v1", territory == "global", let declaredAt else { throw NativeAPIError.invalidResponse }
+                if signedLegacyDevice {
+                    guard source == "legacy_declaration", declaredAt.timeIntervalSince1970 >= 0,
+                          reviewRequired == (nextReviewAt.map { $0 <= Date() } ?? false) else { throw NativeAPIError.invalidResponse }
+                    if let nextReviewAt, nextReviewAt <= declaredAt { throw NativeAPIError.invalidResponse }
+                } else {
+                    guard let nextReviewAt, nextReviewAt > declaredAt, nextReviewAt.timeIntervalSince(declaredAt) <= 365 * 24 * 60 * 60 else { throw NativeAPIError.invalidResponse }
+                }
             }
         }
     }
@@ -697,17 +703,28 @@ struct NativeAudienceDeviceStatus: Equatable, Sendable {
         var fields: Set<String> = ["protocol", "account_id", "device_id", "request_nonce", "audience", "renewal_available", "guardian_review_available", "next_step", "guardian_request", "authority_expires_at"]
         if operation != nil { fields.insert("renewal") }
         try NativeAudienceProjection.keys(wire, fields)
-        guard wire["protocol"].string == "lovelies-audience-device-v1", try wire.uuid("account_id") == account,
+        let legacy = wire["protocol"].string == "lovelies-audience-device-legacy-v1"
+        guard legacy || wire["protocol"].string == "lovelies-audience-device-v1", try wire.uuid("account_id") == account,
               try wire.uuid("device_id") == device, try wire.uuid("request_nonce") == nonce,
               let available = wire["renewal_available"].bool, let guardianAvailable = wire["guardian_review_available"].bool, let next = wire["next_step"].string,
               ["face_login", "profile_recovery", "guardian_review", "audience_review"].contains(next) else { throw NativeAPIError.invalidResponse }
-        accountID = account; deviceID = device; decision = try NativeAudienceDecision(wire["audience"]); renewalAvailable = available; guardianReviewAvailable = guardianAvailable; nextStep = next
+        accountID = account; deviceID = device; decision = try NativeAudienceDecision(wire["audience"], signedLegacyDevice: legacy); renewalAvailable = available; guardianReviewAvailable = guardianAvailable; nextStep = next
         guardianRequest = wire["guardian_request"] == .null ? nil : try NativeAudienceDeviceGuardianRequest(wire["guardian_request"])
         authorityExpiry = wire["authority_expires_at"] == .null ? nil : try NativeRefreshDeliveryRecord.date(wire["authority_expires_at"])
         if let authorityExpiry {
-            guard decision.status == .eligible, !decision.reviewRequired, let nextReviewAt = decision.nextReviewAt,
-                  authorityExpiry <= nextReviewAt else { throw NativeAPIError.invalidResponse }
+            guard decision.status == .eligible, !decision.reviewRequired, legacy || decision.nextReviewAt != nil else { throw NativeAPIError.invalidResponse }
+            if let review = decision.nextReviewAt, authorityExpiry > review { throw NativeAPIError.invalidResponse }
             if decision.guardianRequired == true { guard let guardianRequest, guardianRequest.state == .approved, authorityExpiry <= guardianRequest.expiresAt else { throw NativeAPIError.invalidResponse } }
+        }
+        if legacy {
+            guard operation == nil, !available, !guardianAvailable, next != "audience_review" else { throw NativeAPIError.invalidResponse }
+            if next == "face_login" {
+                guard decision.atLeast13 == true, decision.status == .eligible, !decision.needsReview(),
+                      (authorityExpiry.map { $0 > Date() } ?? (decision.guardianRequired == false && decision.nextReviewAt == nil)) else { throw NativeAPIError.invalidResponse }
+            } else if authorityExpiry != nil { throw NativeAPIError.invalidResponse }
+            if decision.status == .eligible, decision.guardianRequired == true {
+                guard let guardianRequest, guardianRequest.state == .approved, guardianRequest.expiresAt > Date() else { throw NativeAPIError.invalidResponse }
+            }
         }
         guard !available || decision.atLeast13 == true && decision.guardianRequired == false,
               !guardianAvailable || decision.atLeast13 == true && decision.guardianRequired == true, decision.guardianRequired == true || guardianRequest == nil else { throw NativeAPIError.invalidResponse }

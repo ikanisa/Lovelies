@@ -1,9 +1,11 @@
+import { operatorCapabilities } from './operator-capabilities.ts';
 import { assertAudienceCapability, audienceContext } from './audience.ts';
 import { cancelDeviceLifecycle, unusedPendingConsents } from './face-profile.ts';
 import { cancelRefreshDelivery, refreshWithDelivery } from './refresh-delivery.ts';
 import { ApiError, digest, jsonBody, ok, stable, uuid, type Actor, type AppContext } from './types.ts';
 import { restoreOperationID, type RestoreTransactionScope } from './restore-transaction.ts';
 import { sessionRetirementScope, type RetirementSession } from './session-retirement.ts';
+import { managedAuthEnabled, maintainManagedAuth } from './managed-auth.ts';
 const ACCESS_MS = 900000;
 const REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
 const ISSUER = 'lovelies-supabase';
@@ -136,6 +138,7 @@ export async function assertPrivacyActor(actor: Actor, ctx: AppContext, allowExp
         (!allowExpired && session.expires_at <= now) || session.refresh_expires_at <= now ||
         !sameRoles(accountRoles(account.roles_json), actor.roles))
         throw new ApiError(401, 'session_invalid');
+    if(ctx.productSchema===19 && managedAuthEnabled(ctx))throw new ApiError(503,'independent_managed_auth_custody_required');
     if (actor.authMethod === 'anonymous') {
         if (account.identity_state !== 'anonymous' || !sameRoles(actor.roles, ['user']))
             throw new ApiError(401, 'session_invalid');
@@ -228,6 +231,7 @@ export async function authenticate(request: Request, ctx: AppContext): Promise<A
 }
 /** Cryptography is prepared before a PostgreSQL transaction; no session yet exists. */
 export async function prepareSession(spec: SessionSpec, ctx: AppContext): Promise<PreparedSession> {
+    if(ctx.productSchema===19 && managedAuthEnabled(ctx))throw new ApiError(503,'independent_managed_auth_custody_required');
     readRoles(JSON.stringify(spec.roles));
     const createdAt = ctx.now(), issuedSeconds = Math.floor(createdAt / 1000);
     const id = crypto.randomUUID(), refreshToken = opaque('lvs_');
@@ -240,6 +244,7 @@ export async function prepareSession(spec: SessionSpec, ctx: AppContext): Promis
     const accessToken = `${header}.${body}.${base64url(signature)}`;
     signature.fill(0);
     const refreshHash = await digest(refreshToken);
+
     return { spec, id, refreshHash, createdAt, expiresAt: (issuedSeconds + 900) * 1000,
         refreshExpiresAt: createdAt + REFRESH_MS,
         credentials: { access_token: accessToken, refresh_token: refreshToken, expires_in: 900,
@@ -340,6 +345,7 @@ export async function handleAuth(request: Request, ctx: AppContext): Promise<Res
             revision: string;
         }>('SELECT id,revision FROM face_profiles WHERE account_id=? AND status=\'active\'', actor.accountId));
         return ok({ user_id: actor.accountId, name: account.name, roles: actor.roles,
+            ...(ctx.productSchema===19 ? {operator_capabilities: actor.authMethod === 'registered_face' ? await operatorCapabilities(ctx, actor.accountId) : []} : {}),
             auth_method: actor.authMethod, authenticated: actor.authMethod === 'registered_face',
             profile_scope: actor.authMethod === 'registered_face' ? 'registered_face_profile' : 'anonymous_enrollment',
             ...(actor.authMethod === 'registered_face' && profile ? { profile_id: profile.id, profile_revision: profile.revision } : {}) });
@@ -378,6 +384,9 @@ export async function handleAuth(request: Request, ctx: AppContext): Promise<Res
         (await ctx.db.transaction(async restore => {
             await retireCurrentAppSession(actor, ctx, restore);
         }));
+        // The local revocation is already durable. Managed cleanup runs outside
+        // its transaction and remains explicitly pending if GoTrue is unavailable.
+        if(ctx.productSchema===19)await maintainManagedAuth(ctx, 8, actor.accountId);
         return ok({ status: 'logged_out' });
     }
     return null;

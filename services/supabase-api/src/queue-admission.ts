@@ -17,7 +17,7 @@ export function requireQueueAdmission(receipt: QueueAdmission | void): void {
 
 export async function hasOutboxExaminationColumns(db: Database): Promise<boolean> {
     const result = await db.one<{ available: boolean }>(`SELECT
-        (SELECT max(version) FROM lovelies_private.schema_versions) = 21 AND
+        (SELECT max(version) FROM lovelies_private.schema_versions) IN (19,21) AND
         (SELECT count(*) FROM information_schema.columns WHERE table_schema='lovelies_private' AND
           ((table_name IN ('outbox','photo_job_outbox') AND column_name='last_examined_at') OR
            (table_name='privacy_requests' AND column_name='last_recovery_scan_at'))) = 3 AS available`);

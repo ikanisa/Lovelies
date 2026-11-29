@@ -47,6 +47,26 @@ test('annual device status is a read-only pre-camera gate and never renews autom
   assert.equal(h.session.credentials,null);assert.equal(h.session.operator,null);assert.equal(h.session.state.reference,h.reference);
   assert.equal(h.signatures[0].protocol,AUDIENCE_DEVICE_PROTOCOL);assert.equal(h.signatures[0].step,'status');
 });
+
+test('negotiated hosted status opens profile recovery without a challenge and allows only a current adult to continue to sign-in',async()=>{
+  for(const [status,nextStep] of [['eligible','profile_recovery'],['eligible','face_login'],['suspended','profile_recovery']]){
+    const h=returningFixture();h.setCurrent({due:false,nextStep});const forward=h.session.fetch;
+    h.session.fetch=async(url,init)=>{
+      const response=await forward(url,init);
+      if(!new URL(url).pathname.endsWith('/auth/face/audience/status'))return response;
+      assert.match(new Headers(init.headers).get('accept'),/application\/vnd\.lovelies\.audience-device-legacy-v1\+json/);
+      const original=await response.json();
+      return Response.json({...original,protocol:'lovelies-audience-device-legacy-v1',authority_expires_at:null,
+        audience:{...original.audience,status,source:'legacy_declaration',declared_at:new Date(h.now()-400*86400000).toISOString(),next_review_at:null}});
+    };
+    if(status==='suspended')await assert.rejects(h.session.startLogin(),{code:'operator_adult_required'});
+    else if(nextStep==='profile_recovery'){
+      assert.equal(await h.session.startLogin(),null);assert.equal(h.session.audienceReview.kind,'profile-recovery');
+    }else assert.equal((await h.session.startLogin()).purpose,'login');
+    assert.equal(h.calls.filter(call=>call.path==='/auth/face/challenge').length,nextStep==='face_login'?1:0);
+    assert.equal(h.session.operator,null);
+  }
+});
 test('annual review requires a fresh explicit range, confirmation and separate authentication consent',async()=>{
   const h=returningFixture();await h.session.startLogin();
   await assert.rejects(h.session.renewOperatorAudience('18_plus',false,true),{code:'audience_confirmation_required'});

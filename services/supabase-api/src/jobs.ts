@@ -1,7 +1,6 @@
-import type { QueueAdmission } from './types.ts';
 import { maintainAudience } from './audience.ts';
 import { unsupportedCleanupScanCounts } from './cleanup-scan.ts';
-import { ApiError, digest, stable, record, type AppContext, type Database } from './types.ts';
+import { ApiError, digest, stable, record, type AppContext, type Database, type QueueAdmission } from './types.ts';
 import { cleanupFaceProofs } from './face-auth.ts';
 import { finishLifecycleCleanup } from './face-profile.ts';
 import { maintainHostedFaces } from './hosted-face-database.ts';
@@ -11,6 +10,7 @@ import { processNotificationJob, flushNotificationOutbox } from './notifications
 import { expireUploads } from './upload-transfers.ts';
 import { runRetention } from './retention.ts';
 import { pruneRefreshDeliveries } from './refresh-delivery.ts';
+import { maintainManagedAuth } from './managed-auth.ts';
 
 export class PostgresJobQueue {
   constructor(private readonly db:Database,private readonly now=Date.now){}
@@ -70,8 +70,8 @@ export async function jobDomainPending(db:Database,category:string,payload:unkno
 type Job={id:string;category:string;payload_json:string;attempts:number;lease_token:string|null};
 /** Leases survive isolate death. Commit-before-ack + stable IDs make queue delivery
  * at least once; each domain handler revalidates its own bound durable state. */
-export async function drainJobs(ctx:AppContext,limit=8):Promise<{processed:number;failed:number}>{
-  let processed=0,failed=0;
+export async function drainJobs(ctx:AppContext,limit=8):Promise<{processed:number;failed:number;pending?:number}>{
+  let processed=0,failed=0,pending=0;
   for(let i=0;i<limit;i++){
     const outcome=await ctx.db.invocation(async()=>{
       const job=await ctx.db.transaction(async()=>{
@@ -83,13 +83,33 @@ export async function drainJobs(ctx:AppContext,limit=8):Promise<{processed:numbe
       if(!job)return null;
       try{
         const payload=JSON.parse(job.payload_json);
-        if(job.category==='photo')await processPhotoJob(payload,ctx);
+        const photoProgress=job.category==='photo'?await processPhotoJob(payload,ctx):undefined;
+        if(job.category==='photo'){
+          if(photoProgress?.pending){
+            // A complete, durably sealed page is useful progress, not overall
+            // completion or a failed execution. Undo only this invocation's
+            // attempt increment; retain previous failure count/error evidence.
+            const continued=await ctx.db.transaction(async()=>{
+              const domain=await ctx.db.one<{status:string}>('SELECT status FROM processing_attempts WHERE id=?',payload.attempt_id);
+              if(!domain||domain.status!=='queued'||!await ctx.db.one('SELECT attempt_id FROM processing_match_progress WHERE attempt_id=? AND next_ordinal>0',payload.attempt_id))
+                throw new ApiError(503,'matching_progress_changed');
+              return ctx.db.one<{id:string}>(`UPDATE job_queue SET state='pending',lease_token=NULL,lease_until=NULL,
+                attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,available_at=?
+                WHERE id=? AND state='processing' AND lease_token=? RETURNING id`,ctx.now(),job.id,job.lease_token);
+            });
+            return continued?'pending' as const:'failed' as const;
+          }
+        }
+
         else if(job.category==='privacy')await processPrivacyJob(payload,ctx);
         else if(job.category==='notification')await processNotificationJob(payload,ctx);
         else throw new ApiError(500,'invalid_job');
         // A reclaimed job belongs to its successor. Report completion only
         // when this worker actually commits its own processing lease.
-        const completed=await ctx.db.transaction(()=>ctx.db.one<{id:string}>("UPDATE job_queue SET state='completed',lease_token=NULL,lease_until=NULL,completed_at=?,error_code=NULL WHERE id=? AND state='processing' AND lease_token=? RETURNING id",ctx.now(),job.id,job.lease_token));
+        const completed=await ctx.db.transaction(async()=>{
+          if(await jobDomainPending(ctx.db,job.category,payload))return ctx.db.one<{id:string}>("UPDATE job_queue SET state='pending',lease_token=NULL,lease_until=NULL,available_at=?,completed_at=NULL WHERE id=? AND state='processing' AND lease_token=? RETURNING id",ctx.now()+30000,job.id,job.lease_token);
+          return ctx.db.one<{id:string}>("UPDATE job_queue SET state='completed',lease_token=NULL,lease_until=NULL,completed_at=?,error_code=NULL WHERE id=? AND state='processing' AND lease_token=? RETURNING id",ctx.now(),job.id,job.lease_token);
+        });
         return completed?'processed' as const:'failed' as const;
       }catch(error){
         const code=error instanceof ApiError?error.code:'job_execution_failed';
@@ -97,9 +117,9 @@ export async function drainJobs(ctx:AppContext,limit=8):Promise<{processed:numbe
       }
     });
     if(outcome===null)break;
-    if(outcome==='processed')processed++;else failed++;
+    if(outcome==='processed')processed++;else if(outcome==='pending')pending++;else failed++;
   }
-  return {processed,failed};
+  return {processed,failed,...(pending?{pending}:{})};
 }
 
 const DAY=86400000;
@@ -216,6 +236,9 @@ export async function maintain(ctx:AppContext):Promise<{processed:number;failed:
       }
     }
     const jobs=await drainJobs(ctx);
+    let managed_auth:{retired:number;unresolved:number}|null=null;
+    try{if(ctx.productSchema===19){managed_auth=await maintainManagedAuth(ctx);if(managed_auth.unresolved)maintenance_errors++;}}
+    catch(error){if(error instanceof ApiError&&error.code.startsWith('restore_'))throw error;maintenance_errors++;}
     let privacy_health:PrivacyHealth,scan_integrity:ScanIntegrity|null=null;
     try{
       privacy_health=await readPrivacyHealth(ctx,value=>{scan_integrity=value;});
@@ -230,6 +253,6 @@ export async function maintain(ctx:AppContext):Promise<{processed:number;failed:
       privacy_health={protocol:'lovelies-maintenance-health-v1',status:'unavailable',observed_at:new Date(ctx.now()).toISOString(),deadlines_seconds:healthDeadlines,
         holds:null,deletion_requests:null,cleanup:null,writers:null,scan_integrity,backups:backupQualification};
     }
-    return {...jobs,maintenance_errors,retention,privacy_health};
+    return {...jobs,maintenance_errors,retention,privacy_health,...(ctx.productSchema===19 ? {managed_auth} : {})};
   });
 }

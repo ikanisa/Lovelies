@@ -20,6 +20,9 @@ export function audienceDecisionFields(value) {
   return Object.freeze({at_least_13:value.at_least_13,guardian_required:value.guardian_required});
 }
 export function audienceRecord(value,now=Date.now()) {
+  return parseAudienceRecord(value,now,false);
+}
+function parseAudienceRecord(value,now,legacyDevice) {
   const a=value;
   if(!a||typeof a!=='object'||Array.isArray(a)||own(a,'age_band')||
       !['unknown','blocked','guardian_pending','eligible','suspended'].includes(a.status)||
@@ -33,19 +36,21 @@ export function audienceRecord(value,now=Date.now()) {
         a.policy_version!==AUDIENCE_POLICY||a.rule_version!==AUDIENCE_RULE||a.territory!=='global'||
         !['self_declaration','independent_review','legacy_declaration'].includes(a.source))fail('audience_response_invalid');
     declaredAt=typeof a.declared_at==='string'?Date.parse(a.declared_at):NaN;
-    nextReviewAt=typeof a.next_review_at==='string'?Date.parse(a.next_review_at):NaN;
-    if(!Number.isFinite(declaredAt)||!Number.isFinite(nextReviewAt)||declaredAt<0||nextReviewAt<=declaredAt||nextReviewAt>declaredAt+365*day||
+    nextReviewAt=legacyDevice&&a.next_review_at===null?null:typeof a.next_review_at==='string'?Date.parse(a.next_review_at):NaN;
+    if(!Number.isFinite(declaredAt)||declaredAt<0||legacyDevice&&a.source!=='legacy_declaration'||
+        nextReviewAt!==null&&(!Number.isFinite(nextReviewAt)||nextReviewAt<=declaredAt||!legacyDevice&&nextReviewAt>declaredAt+365*day)||
+        legacyDevice&&a.review_required!==(nextReviewAt!==null&&nextReviewAt<=now)||
         (!a.at_least_13&&a.status!=='blocked')||(a.status==='guardian_pending'&&!a.guardian_required)||
-        (a.status==='eligible'&&(!a.at_least_13||a.review_required||nextReviewAt<=now)))fail('audience_response_invalid');
+        (a.status==='eligible'&&(!a.at_least_13||a.review_required||nextReviewAt!==null&&nextReviewAt<=now)))fail('audience_response_invalid');
   }
   return Object.freeze({atLeast13:a.at_least_13,guardianRequired:a.guardian_required,status:a.status,version:a.version,
     policyVersion:a.policy_version,source:a.source,ruleVersion:a.rule_version,territory:a.territory,declaredAt,nextReviewAt,
-    reviewRequired:a.review_required||(!unknown&&nextReviewAt<=now)});
+    reviewRequired:a.review_required||(nextReviewAt!==null&&nextReviewAt<=now)});
 }
-function authorityDeadline(value,current,now,required) {
+function authorityDeadline(value,current,now,required,legacyDevice=false) {
   if(value===null){if(required)fail('audience_response_invalid');return null;}
   const deadline=typeof value==='string'?Date.parse(value):NaN;
-  if(!Number.isFinite(deadline)||deadline<=now||current.nextReviewAt===null||deadline>current.nextReviewAt||current.reviewRequired||current.status!=='eligible')fail('audience_response_invalid');
+  if(!Number.isFinite(deadline)||deadline<=now||(current.nextReviewAt===null?!legacyDevice:deadline>current.nextReviewAt)||current.reviewRequired||current.status!=='eligible')fail('audience_response_invalid');
   return deadline;
 }
 export function audienceProjection(value,accountId,now=Date.now()) {
@@ -95,12 +100,14 @@ export function currentAudienceProjection(value,accountId,now=Date.now()) {
     capabilities:Object.freeze(Object.fromEntries(AUDIENCE_PURPOSES.map(p=>[p,c[p]])))});
 }
 export function audienceDeviceStatus(value,{accountId,deviceId,requestNonce},now=Date.now()) {
-  if(value?.protocol!==AUDIENCE_DEVICE_PROTOCOL||!uuid(accountId)||!uuid(deviceId)||!uuid(requestNonce)||
+  const legacy=value?.protocol==='lovelies-audience-device-legacy-v1';
+  if(!legacy&&value?.protocol!==AUDIENCE_DEVICE_PROTOCOL||!uuid(accountId)||!uuid(deviceId)||!uuid(requestNonce)||
       value.account_id!==accountId||value.device_id!==deviceId||value.request_nonce!==requestNonce||typeof value.renewal_available!=='boolean'||
       typeof value.guardian_review_available!=='boolean'||!own(value,'guardian_request')||
       !['face_login','profile_recovery','guardian_review','audience_review'].includes(value.next_step)||
       ['access_token','refresh_token','challenge','capabilities'].some(key=>own(value,key)))fail('audience_device_response_invalid');
-  const current=audienceRecord(value.audience,now);
+  const current=parseAudienceRecord(value.audience,now,legacy);
+  if(legacy&&(value.renewal_available||value.guardian_review_available||own(value,'renewal')))fail('audience_device_response_invalid');
   if(value.renewal_available&&(current.atLeast13!==true||current.guardianRequired!==false||!current.reviewRequired))fail('audience_device_response_invalid');
   if(value.guardian_review_available&&(current.atLeast13!==true||current.guardianRequired!==true||value.next_step!=='guardian_review'))fail('audience_device_response_invalid');
   if(value.next_step==='audience_review'&&(!value.renewal_available||current.atLeast13!==true||current.guardianRequired!==false||!current.reviewRequired))fail('audience_device_response_invalid');
@@ -108,8 +115,11 @@ export function audienceDeviceStatus(value,{accountId,deviceId,requestNonce},now
   if(guardian!=null&&(!uuid(guardian.id)||!['pending','under_review','approved','rejected','withdrawn','expired'].includes(guardian.state)||
       !Number.isSafeInteger(guardian.revision)||guardian.revision<1||guardian.policy_version!==AUDIENCE_POLICY||typeof guardian.expires_at!=='string'||
       !Number.isFinite(Date.parse(guardian.expires_at))||Object.keys(guardian).sort().join(',')!=='expires_at,id,policy_version,revision,state'))fail('audience_device_response_invalid');
-  const authorityExpiresAt=authorityDeadline(value.authority_expires_at,current,now,current.status==='eligible'&&current.atLeast13===true&&!current.reviewRequired);
-  if(value.next_step==='face_login'&&authorityExpiresAt===null)fail('audience_device_response_invalid');
+  const login=value.next_step==='face_login',openAdult=legacy&&current.atLeast13===true&&current.guardianRequired===false&&current.nextReviewAt===null;
+  const authorityExpiresAt=authorityDeadline(value.authority_expires_at,current,now,legacy?login&&!openAdult:current.status==='eligible'&&current.atLeast13===true&&!current.reviewRequired,legacy);
+  if(login&&(current.status!=='eligible'||current.reviewRequired||current.atLeast13!==true||authorityExpiresAt===null&&!openAdult)||
+      legacy&&(!login&&authorityExpiresAt!==null||guardian!=null&&current.guardianRequired!==true||
+      current.status==='eligible'&&current.guardianRequired===true&&(guardian?.state!=='approved'||Date.parse(guardian.expires_at)<=now||authorityExpiresAt!==null&&authorityExpiresAt>Date.parse(guardian.expires_at))))fail('audience_device_response_invalid');
   return Object.freeze({accountId,deviceId,...current,authorityExpiresAt,renewalAvailable:value.renewal_available,
     guardianReviewAvailable:value.guardian_review_available,nextStep:value.next_step});
 }

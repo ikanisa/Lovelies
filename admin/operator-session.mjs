@@ -305,7 +305,8 @@ export class OperatorSession {
     const body={...common,...(decisionBody??{})},proof={protocol:AUDIENCE_DEVICE_PROTOCOL,step,...body};
     const signature=await this.proof(proof,scope.epoch);this.checkAudienceScope(scope);
     if(common.request_expires_at<=this.now())fail('audience_device_request_expired');
-    const value=await this.request('/auth/face/audience/'+step,{method:'POST',token:null,body:{...body,device_signature:signature}});
+    const headers=step==='status'?{accept:'application/vnd.lovelies.audience-device-legacy-v1+json, application/json'}:{};
+    const value=await this.request('/auth/face/audience/'+step,{method:'POST',token:null,headers,body:{...body,device_signature:signature}});
     this.checkAudienceScope(scope);if(common.request_expires_at<=this.now())fail('audience_device_request_expired');
     const current=audienceDeviceStatus(value,{accountId:scope.accountId,deviceId:scope.reference.deviceId,requestNonce:common.request_nonce},this.now());
     return {value,current};
@@ -438,14 +439,15 @@ export class OperatorSession {
           reference:scope.reference,referenceBinding:scope.referenceBinding};return null;
       }
       if(current.status!=='eligible')fail('operator_adult_required');
-      if(current.nextStep!=='face_login'){
+      if(current.nextStep==='profile_recovery'){
         this.audienceReview={kind:'profile-recovery',epoch:scope.epoch,current};return null;
       }
+      if(current.nextStep!=='face_login')fail('operator_adult_required');
     }
     const value=await this.request('/auth/face/challenge',{method:'POST',token:null,body:{face_handle:r.faceHandle,device_id:r.deviceId}});
     this.checkAudienceScope(scope);
     const challenge=faceChallenge(audienceChallenge(value,this.now()),{purpose:'login',accountId:r.accountId,deviceId:r.deviceId},this.now());
-    if(current&&(challenge.audience_authority.audience_version!==current.version||Date.parse(challenge.audience_authority.expires_at)>current.authorityExpiresAt))fail('audience_challenge_invalid');
+    if(current&&(challenge.audience_authority.audience_version!==current.version||current.authorityExpiresAt!==null&&Date.parse(challenge.audience_authority.expires_at)>current.authorityExpiresAt))fail('audience_challenge_invalid');
     if(value.profile_id!==r.profileId || value.profile_revision!==r.profileRevision || value.model_id!==r.modelId || value.policy_version!==this.policy)fail('registered_reference_changed');
     this.challenge=challenge;this.captures=[];return this.challenge;
   }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import {applyFixtureMigrations} from './schema-fixture.mjs';
+import {historicalProductMigrations} from './consolidation/migration-lineages.mjs';
 import {PGlite} from '@electric-sql/pglite';
 import {PostgresDatabase,connectPostgres} from '../src/database.ts';
 import {isolatedPostgres} from './postgres-harness.mjs';
-import {createApp,createHandler} from '../src/index.ts';
+import {createApp,createHandler,createProductQualificationApp} from '../src/index.ts';
 import {PostgresJobQueue,drainJobs,maintain} from '../src/jobs.ts';
 import {INFERENCE_ENGINE_SPACE} from '../src/inference-contract.ts';
 import {encodeGeneration} from '../src/inference-generation.ts';
@@ -28,12 +29,20 @@ export class MemoryBucket {
   async delete(key){for(const item of typeof key==='string'?[key]:key)this.rows.delete(item);}
   async list(){return {objects:await Promise.all([...this.rows.keys()].map(key=>this.head(key))),truncated:false};}
 }
-export async function startHarness({faceVerifier,photoProcessor,storeVerifier,pushService,mediaWriteGate,buckets,vars={},consumeQueue=true,throughSchema=15}={}){
+export async function startHarness({faceVerifier,photoProcessor,storeVerifier,pushService,mediaWriteGate,buckets,vars={},consumeQueue=true,throughSchema=15,productSchema}={}){
   const localDatabase=process.env.TEST_DATABASE_URL?await isolatedPostgres(process.env.TEST_DATABASE_URL):null;
   const engine=localDatabase?.engine??await PGlite.create();
   try{
     if(!localDatabase)await engine.exec('CREATE ROLE anon; CREATE ROLE authenticated;');
-    await applyFixtureMigrations(engine,{through:throughSchema,withAdvisoryLock:Boolean(localDatabase)});
+    if(productSchema === 19){
+      await engine.exec(`CREATE SCHEMA auth;
+        CREATE TABLE auth.users(id uuid PRIMARY KEY,is_anonymous boolean,deleted_at timestamptz,banned_until timestamptz);
+        CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid REFERENCES auth.users(id),not_after timestamptz,created_at timestamptz)`);
+      for(const sql of historicalProductMigrations().values())
+        await engine.exec(localDatabase ? sql : sql.replaceAll('PERFORM pg_advisory_xact_lock(704536419730718193::bigint);',''));
+    }else{
+      await applyFixtureMigrations(engine,{through:throughSchema,withAdvisoryLock:Boolean(localDatabase)});
+    }
   }catch(error){
     if(localDatabase)try{await engine.close();}catch(cleanupError){try{if(error instanceof Error&&Object.isExtensible(error))Object.defineProperty(error,'cleanupErrors',{value:[cleanupError],configurable:true});}catch{}}
     throw error;
@@ -50,15 +59,16 @@ export async function startHarness({faceVerifier,photoProcessor,storeVerifier,pu
     const operation=tail.then(async()=>{await engine.exec('BEGIN');try{const value=await callback({query,begin:()=>{throw new Error('nested raw connection');}});await engine.exec('COMMIT');return value;}catch(error){await engine.exec('ROLLBACK');throw error;}});
     tail=operation.catch(()=>{});return operation;
   }};
-  const db=localDatabase?connectPostgres(localDatabase.url):new PostgresDatabase(connection);
-  const env={INFERENCE_ENGINE_IDENTITY:fixtureInferenceGeneration,APP_ENV:'test',AUTH_SIGNING_SECRET:'local-fixture-only-auth-key-32-characters',MEDIA_SIGNING_SECRET:'local-fixture-only-media-key-32-characters',INTERNAL_MAINTENANCE_SECRET:'local-fixture-only-maintenance-key-32-characters',FACE_AUTH_POLICY_VERSION:'face-policy-fixture-v1',PHOTO_MODEL_VERSION:'face-model-fixture-v1',PHOTO_CONSENT_POLICY_VERSION:'photo-policy-fixture-v1',PUBLIC_API_BASE_URL:'http://localhost/functions/v1/lovelies-api',ALLOWED_ORIGINS:'http://127.0.0.1:8765',PUBLIC_APP_BASE_URL:'http://127.0.0.1:8765',...vars,
+  const db=localDatabase?connectPostgres(localDatabase.url,undefined,undefined,undefined,productSchema):new PostgresDatabase(connection,undefined,productSchema);
+  const env={INFERENCE_ENGINE_IDENTITY:fixtureInferenceGeneration,APP_ENV:'test',AUTH_SIGNING_SECRET:'local-fixture-only-auth-key-32-characters',MEDIA_SIGNING_SECRET:'local-fixture-only-media-key-32-characters',INTERNAL_MAINTENANCE_SECRET:'local-fixture-only-maintenance-key-32-characters',FACE_AUTH_POLICY_VERSION:'face-policy-fixture-v1',PHOTO_MODEL_VERSION:'face-model-fixture-v1',PHOTO_CONSENT_POLICY_VERSION:'photo-policy-fixture-v1',PUBLIC_API_BASE_URL:'http://localhost/functions/v1/lovelies-api',ALLOWED_ORIGINS:'http://127.0.0.1:8765',PUBLIC_APP_BASE_URL:'http://127.0.0.1:8765',
+    ...(productSchema===19 ? {UPLOAD_MAX_INFLIGHT:'10000',UPLOAD_MAX_RESERVED_SOURCE_BYTES:'107374182400',UPLOAD_MAX_DAILY_SOURCE_BYTES:'107374182400',UPLOAD_MAX_DAILY_RESERVATIONS:'10000',PHOTO_MAX_DAILY_ATTEMPTS:'10000'} : {}),...vars,
     PHOTOS:buckets?.PHOTOS??new MemoryBucket(),QUARANTINE:buckets?.QUARANTINE??new MemoryBucket(mediaWriteGate),PRIVACY_EXPORTS:buckets?.PRIVACY_EXPORTS??new MemoryBucket(),PHOTO_JOBS:new PostgresJobQueue(db)};
   const response=value=>value instanceof Response?value:Response.json(value);
   if(faceVerifier)env.FACE_AUTH_VERIFIER={fetch:async request=>{const form=await request.formData();return response(await faceVerifier(JSON.parse(String(form.get('envelope'))),form));}};
   if(photoProcessor)env.PHOTO_PROCESSOR={fetch:async request=>response(await photoProcessor(await request.json()))};
   if(storeVerifier)env.STORE_VERIFIER={fetch:async(input,init)=>{const request=input instanceof Request?input:new Request(input,init);return response(await storeVerifier(await request.json(),new URL(request.url).pathname));}};
   if(pushService)env.PUSH_SERVICE={fetch:async(input,init)=>response(await pushService(input instanceof Request?input:new Request(input,init)))};
-  const app=createApp(db,env),handler=createHandler(app);
+  const app=productSchema === 19 ? createProductQualificationApp(db,env) : createApp(db,env),handler=createHandler(app);
   const pendingJobs=new Set();
   const scheduleJobs=()=>{const operation=drainJobs(app).finally(()=>pendingJobs.delete(operation));pendingJobs.add(operation);void operation.catch(()=>{});};
   const request=async(path,{token,body,raw,method=body===undefined&&raw===undefined?'GET':'POST',headers={}}={})=>{
@@ -70,7 +80,7 @@ export async function startHarness({faceVerifier,photoProcessor,storeVerifier,pu
   const json=async(path,options={},expected=200)=>{const res=await request(path,options),value=await res.json();assert.equal(res.status,expected,`${options.method??'request'} ${path}: ${value?.error?.code??value?.status??'unexpected_response'}`);return value;};
   // Fixture setup/corruption is an explicit write transaction. Production
   // automatic all()/one() are PostgreSQL READ ONLY, including SELECT functions.
-  const harness={engine,db,app,env,request,json,databaseUrl:localDatabase?.url,storage:{exec:(sql,...bindings)=>db.transaction(()=>db.all(sql,...bindings))},anonymous:async({adult=false}={})=>{const guest=await json('/auth/anonymous',{body:{}},201);if(adult)await json('/me/audience',{token:guest.access_token,method:'PUT',body:{age_band:'18_plus',policy_version:'audience-2026-10-24-v1',expected_version:0,operation_key:crypto.randomUUID()}});return guest;},community:(token,action,payload={},expected=200)=>json('/community/action',{token,body:{action,payload}},expected),alarm:()=>maintain(app),mf:{getR2Bucket:async name=>env[name]},close:async()=>{instances.delete(harness);await Promise.allSettled([...pendingJobs]);await tail;await db.close?.();await engine.close();}};
+  const harness={engine,db,app,env,request,json,databaseUrl:localDatabase?.url,storage:{exec:(sql,...bindings)=>db.transaction(()=>db.all(sql,...bindings))},anonymous:async({adult=false}={})=>{const guest=await json('/auth/anonymous',{body:{}},201);if(adult)await json('/me/audience',{token:guest.access_token,method:'PUT',body:{...(productSchema === 19 ? {at_least_13:true,guardian_required:false} : {age_band:'18_plus'}),policy_version:'audience-2026-10-24-v1',expected_version:0,operation_key:crypto.randomUUID()}});return guest;},community:(token,action,payload={},expected=200)=>json('/community/action',{token,body:{action,payload}},expected),alarm:()=>maintain(app),mf:{getR2Bucket:async name=>env[name]},close:async()=>{instances.delete(harness);await Promise.allSettled([...pendingJobs]);await tail;await db.close?.();await engine.close();}};
   instances.add(harness);return harness;
 }
 export async function closeHarnesses(){await Promise.all([...instances].map(h=>h.close()));}

@@ -10,6 +10,12 @@ import { handleProfile } from './profile.ts';
 import { handleIdentity } from './identity.ts';
 import { handleEntitlements } from './entitlements.ts';
 import { handleDownloadV2 } from './download-v2.ts';
+import { handleOperatorAccess } from './operator-access.ts';
+import { handleOperatorRecovery } from './operator-recovery.ts';
+import { uploadBudgetConfiguration } from './upload-budgets.ts';
+import { pushRosterReady } from './push-roster.ts';
+import { managedAuthEnabled, validateManagedAuthConfiguration } from './managed-auth.ts';
+import { validateManagedAuthDatabase } from './managed-auth-database.ts';
 import { handleOperators } from './operators.ts';
 import { handleAdminUsers } from './admin-users.ts';
 import { handleNotifications } from './notifications.ts';
@@ -17,14 +23,21 @@ import { handleRetention } from './retention.ts';
 import { handleProcessing } from './processing.ts';
 import { handlePrivacy } from './privacy.ts';
 import { ApiError, digest, ok, type AppContext, type Database, type SupabaseEnv } from './types.ts';
-import { databaseReadiness } from './schema-readiness.ts';
+import { databaseReadiness, productSchemaReadiness } from './schema-readiness.ts';
 import { isCombinedFaceCaptureRoute,qualifyFaceCapture } from './combined-face-qualification.ts';
 import { combinedQualificationReadiness } from './combined-schema-qualification.ts';
 import { qualifyManagedLogout,qualifyManagedRefresh,qualifyAnonymousSignup,type CandidateAuth } from './combined-anonymous-qualification.ts';
 import { maintain } from './jobs.ts';
 
 export function createApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
-  const app:AppContext={db,env,now,authenticate:request=>authenticate(request,app),assertActor:actor=>assertActor(actor,app)};return app;
+  return applicationContext(db,env,now);
+}
+export function createProductQualificationApp(db:Database,env:SupabaseEnv,now=Date.now):AppContext {
+  if(env.APP_ENV !== 'test')throw new Error('Schema 19 qualification requires a test environment');
+  return applicationContext(db,env,now,19);
+}
+function applicationContext(db:Database,env:SupabaseEnv,now:()=>number,productSchema?:19):AppContext {
+  const app:AppContext={db,env,now,...(productSchema ? {productSchema} : {}),authenticate:request=>authenticate(request,app),assertActor:actor=>assertActor(actor,app)};return app;
 }
 function failure(error:unknown):Response {
   if(error instanceof ApiError)return ok({error:{code:error.code}},error.status);
@@ -79,7 +92,9 @@ export function createCombinedQualificationHandler(ctx:AppContext,custody:Candid
   return buildHandler(ctx,custody);
 }
 function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)=>Promise<Response>{
-  const readiness=()=>candidate?combinedQualificationReadiness(ctx):databaseReadiness(ctx.db);
+  const historical = ctx.productSchema === 19;
+  if(historical && (candidate || ctx.env.APP_ENV !== 'test'))throw new Error('Invalid schema qualification context');
+  const readiness=()=>candidate ? combinedQualificationReadiness(ctx) : historical ? productSchemaReadiness(ctx.db) : databaseReadiness(ctx.db);
   const requireCurrentDatabase=async()=>{if(!(await readiness()).ready)throw new ApiError(503,'database_schema_not_ready');};
   return async incoming=>{
     const origin=incoming.headers.get('origin');
@@ -121,14 +136,36 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
         }else if(request.method==='GET'&&(path==='/health'||path==='/ready')){
           const {version,ready}=await readiness();
           const missing=path==='/ready'?missingConfiguration(ctx.env):[];
+          if(historical && path==='/ready'){
+            if(ctx.env.PUSH_PROVIDER_GENERATION || ctx.env.PUSH_LEDGER_ID || ctx.env.PUSH_LEDGER_BOOTSTRAP_ID){
+              for(const key of ['PUSH_SERVICE','PUSH_PROVIDER_GENERATION','PUSH_LEDGER_ID','PUSH_LEDGER_BOOTSTRAP_ID'] as const)
+                if(!ctx.env[key])missing.push(key);
+            }
+            missing.push(...uploadBudgetConfiguration(ctx.env).missing);
+          }
           let inferenceReady:boolean|undefined;
           if(path==='/ready'){
             inferenceReady=false;
             if(ready)try{inferenceReady=!!ctx.env.MODEL_SERVICE_READINESS&&await ctx.env.MODEL_SERVICE_READINESS(request.signal)===true;}catch{inferenceReady=false;}
           }
-          const available=ready&&!missing.length&&inferenceReady!==false;
+          let managedAuthReady:boolean|undefined, pushReady:boolean|undefined;
+          if(historical && path==='/ready'){
+            managedAuthReady=false; pushReady=false;
+            if(ready){
+              try{
+                if(managedAuthEnabled(ctx)){
+                  await validateManagedAuthConfiguration(ctx);
+                  await validateManagedAuthDatabase(ctx);
+                  managedAuthReady=await ctx.env.MANAGED_AUTH!.ready();
+                }
+              }catch{managedAuthReady=false;}
+              try{pushReady=await pushRosterReady(ctx);}catch{pushReady=false;}
+            }
+          }
+          const available=ready&&!missing.length&&inferenceReady!==false&&managedAuthReady!==false&&pushReady!==false;
           response=ok({status:available?'ok':'unavailable',service:'lovelies-supabase-api',database:'supabase_postgresql',database_ready:ready,schema_version:version,missing,
-            ...(path==='/ready'?{inference_ready:inferenceReady}:{}),verification:'registered_face_comparison',liveness_required:false,hosted_provider_acceptance:false},available?200:503);
+            ...(path==='/ready'?{inference_ready:inferenceReady}:{}),
+            ...(managedAuthReady === undefined ? {} : {managed_auth_ready:managedAuthReady,push_roster_ready:pushReady}),verification:'registered_face_comparison',liveness_required:false,hosted_provider_acceptance:false},available?200:503);
         }else if(path==='/_internal/hosted-face/maintain'&&request.method==='POST'){
           if(!await maintenanceAuthorized(request,ctx.env,'hosted-face'))throw new ApiError(404,'route_not_found');
           await requireCurrentDatabase();
@@ -166,7 +203,7 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
             if(path.startsWith('/auth/face/identify/')||path.startsWith('/auth/face/enroll/')||path==='/auth/face/link/complete')
               await limitAuth(request,ctx,'hosted-face');
             let handled:Response|null=null;
-            for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleHostedFaceAuth,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,handleDownloadV2,handleEntitlements,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
+            for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleHostedFaceAuth,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,...(historical?[]:[handleDownloadV2]),handleEntitlements,handleOperatorAccess,handleOperatorRecovery,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
               handled=await handler(request,ctx);if(handled)break;
             }
             if(!handled)throw new ApiError(404,'route_not_found');response=handled;

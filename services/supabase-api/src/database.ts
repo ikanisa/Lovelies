@@ -47,6 +47,7 @@ export interface SqlConnection {
 /** Independent restore admission is deliberately an injected production port;
  * a missing database control row is never created by request handling. */
 export interface DatabaseFence {
+  readonly productSchema?:19;
   reconcile?(connection:SqlConnection):Promise<void>;
   enter(connection:SqlConnection):Promise<unknown>;
   checkIntent?(connection:SqlConnection,admission:unknown,intent:unknown):Promise<void>;
@@ -70,7 +71,7 @@ const lineageID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 export class PostgresDatabase implements Database {
   private readonly transactions=new AsyncLocalStorage<TransactionFrame>();
   private readonly invocations=new AsyncLocalStorage<InvocationFrame>();
-  constructor(private readonly connection:SqlConnection,private readonly fence?:DatabaseFence){}
+  constructor(private readonly connection:SqlConnection,private readonly fence?:DatabaseFence,private readonly unfencedProductSchema?:19){}
   private unavailable(frame=this.invocations.getStore()):never {
     if(frame)frame.failed=true;
     throw new ApiError(503,frame?.failureCode??'restore_reconciliation_required');
@@ -96,7 +97,7 @@ export class PostgresDatabase implements Database {
   bindInvocationAuthority(check:()=>Promise<void>,fresh:()=>void,outcomeCode:InvocationAuthorityOutcomeCode='store_operation_outcome_unresolved'):void {
     const frame=this.assertInvocation();
     if(!frame||frame.authority||this.transactions.getStore()||typeof check!=='function'||typeof fresh!=='function'||
-      !['store_operation_outcome_unresolved','privacy_export_grant_outcome_unresolved','download_operation_outcome_unresolved'].includes(outcomeCode))
+      !['store_operation_outcome_unresolved','privacy_export_grant_outcome_unresolved','download_operation_outcome_unresolved','queue_repair_outcome_unresolved','audience_operation_outcome_unresolved'].includes(outcomeCode))
       throw new ApiError(500,'invocation_authority_invalid');
     frame.authority=Object.freeze({check,fresh,outcomeCode});
   }
@@ -161,6 +162,7 @@ export class PostgresDatabase implements Database {
     if(this.transactions.getStore()!.readOnly)throw new ApiError(500,'read_only_transaction');
     await this.all(sql,...bindings);
   }
+  inTransaction():boolean {return this.transactions.getStore() !== undefined;}
   /** Call before multi-transaction jobs: joined scopes cannot independently commit. */
   requireTransactionBoundary():void {
     this.assertInvocation();
@@ -197,7 +199,8 @@ export class PostgresDatabase implements Database {
     this.assertInvocation();
     if(this.fence?.reconcile){try{await this.fence.reconcile(this.connection);}catch(error){const frame=this.invocations.getStore();if(frame)frame.failed=true;throw error;}}
     let prepared:unknown,commitDispatched=false,callbackThrew=false,callbackFailure:unknown,result:T;
-    const collector=new RestoreTransactionCollector(readOnly,intent!==undefined),restore=collector.scope;
+    const productSchema=this.fence?this.fence.productSchema:this.unfencedProductSchema;
+    const collector=new RestoreTransactionCollector(readOnly,intent!==undefined,productSchema),restore=collector.scope;
     try{result=await this.connection.begin(connection=>this.transactions.run({connection,readOnly,restore,validating:false,validators:[]},async()=>{
       try{
         // This is enforced by PostgreSQL, including modifying CTEs and volatile
@@ -283,7 +286,7 @@ export class PostgresDatabase implements Database {
   async close():Promise<void>{await this.connection.close?.();}
 }
 
-export function connectPostgres(url:string,rootCertificate?:string,fence?:DatabaseFence,policy?:DatabaseTlsPolicy):PostgresDatabase {
+export function connectPostgres(url:string,rootCertificate?:string,fence?:DatabaseFence,policy?:DatabaseTlsPolicy,unfencedProductSchema?:19):PostgresDatabase {
   const target=new URL(url);
   if(!['postgres:','postgresql:'].includes(target.protocol))throw new Error('PostgreSQL URL required');
   const local=['127.0.0.1','localhost','::1','[::1]'].includes(target.hostname);
@@ -299,5 +302,5 @@ export function connectPostgres(url:string,rootCertificate?:string,fence?:Databa
     begin:async<T>(callback:(connection:SqlConnection)=>Promise<T>)=>await sql.begin(async tx=>callback(wrap(tx as unknown as typeof sql))) as T,
   });
   const connection=wrap(sql);connection.close=async()=>{await sql.end({timeout:5});};
-  return new PostgresDatabase(connection,fence);
+  return new PostgresDatabase(connection,fence,unfencedProductSchema);
 }

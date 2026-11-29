@@ -8,13 +8,11 @@ as well as the version before health or application routes can succeed.
 
 ## Verified locally
 
-`pnpm backend:schema:rehearse` reads the historical SQL from each pinned Git
-commit available in the checkout. When a commit is missing from a shallow or
-single-branch clone, the rehearsal reads shared and main migrations from
-`supabase/migrations` and the six PR #1 migrations from
-`services/supabase-api/test/consolidation/migrations`. It checks every SQL file against
-its SHA-256 in `services/supabase-api/test/consolidation/migrations.json` before
-adapting either migration history.
+`pnpm backend:schema:rehearse` loads the shared and hosted migrations from
+`supabase/migrations` and the six schema 19 migrations from
+`services/supabase-api/test/consolidation/migrations`. It verifies each file
+against its SHA-256 in `services/supabase-api/test/consolidation/migrations.json`.
+A source checkout contains all inputs for the rehearsal.
 
 It rehearses fresh installation (main chain followed by a renumbered draft
 bridge), historical hosted-style v8 and v12 upgrades, an upgrade from main v15
@@ -37,6 +35,27 @@ The active SQL directory and runtime schema version remain unchanged. The
 bridge is rehearsal-only: its two orders have different version histories
 even though their tested catalog surfaces match. Do not put an ad hoc bridge
 in the active migrations directory or run it against a running service.
+
+## Recovered backend source
+
+The November 29 checkout recovery restored the schema 19 service modules,
+their tests, and the operator recovery command under `services/supabase-api`.
+The November 1 `reconciliation-disposition.json` records the original source
+decisions and hashes for that release.
+
+The Edge entrypoint selects the hosted schema 15 contract. Its saved-device
+eligibility check verifies the registered device signature and uses the review
+date recorded for that account. A withdrawn face consent permits only the
+existing profile recovery flow for an otherwise eligible account. Support and
+upload detail reads recheck the operator's authority before releasing the reply.
+
+The test harness selects schema 19 through the same application router and
+verifies its catalog before serving requests. Its suites exercise chunked
+privacy exports, delegated operators, recoverable queue processing and the
+independent restore journal. Managed session issuance uses the established
+independent custody flow. The recovery command checks the local schema and
+confirms that the journal belongs to the same database and recovery generation
+before it can change journal state.
 
 ## Integration order
 

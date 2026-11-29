@@ -94,7 +94,7 @@ data class AudienceDecision(val atLeast13: Boolean?,val guardianRequired: Boolea
     fun needsReview(now: Long=System.currentTimeMillis()): Boolean=reviewRequired || nextReview?.let { it<=now }==true
     companion object {
         private val fields=setOf("at_least_13","guardian_required","status","version","policy_version","source","rule_version","territory","declared_at","next_review_at","review_required")
-        fun parse(value: Any?,legacyReceipt: Boolean=false): AudienceDecision {
+        fun parse(value: Any?,legacyReceipt: Boolean=false,signedLegacyDevice: Boolean=false): AudienceDecision {
             val row=NativeProtocol.obj(value)
             val oldFields=setOf("age_band","status","version","policy_version","next_review_at")
             if(row.keys!=if(legacyReceipt)oldFields else fields)throw LiveFailure("audience_response_invalid")
@@ -115,7 +115,12 @@ data class AudienceDecision(val atLeast13: Boolean?,val guardianRequired: Boolea
                 if(version!=0L || status!="unknown" || row["policy_version"]!=null || next!=null || required || source!=null || rule!=null || territory!=null || declared!=null)throw LiveFailure("audience_response_invalid")
             } else {
                 if(version<1 || row["policy_version"]!=AudienceProtocol.POLICY || status=="unknown" || atLeast==false && status!="blocked" || atLeast==true && guardian==false && status !in setOf("eligible","suspended"))throw LiveFailure("audience_response_invalid")
-                if(!legacyReceipt && (source !in setOf("self_declaration","independent_review","legacy_declaration") || rule!="audience-13-plus-guardian-v1" || territory!="global" || declared==null || next==null || next<=declared || next-declared>365L*24*60*60*1000))throw LiveFailure("audience_response_invalid")
+                if(!legacyReceipt) {
+                    if(source !in setOf("self_declaration","independent_review","legacy_declaration") || rule!="audience-13-plus-guardian-v1" || territory!="global" || declared==null)throw LiveFailure("audience_response_invalid")
+                    if(signedLegacyDevice) {
+                        if(source!="legacy_declaration" || declared<0 || next!=null && next<=declared || required!=(next!=null && next<=System.currentTimeMillis()))throw LiveFailure("audience_response_invalid")
+                    } else if(next==null || next<=declared || next-declared>365L*24*60*60*1000)throw LiveFailure("audience_response_invalid")
+                }
                 if(required && atLeast==true && guardian==false && status!="suspended")throw LiveFailure("audience_response_invalid")
             }
             return AudienceDecision(atLeast,guardian,status,version,next,required,source,rule,territory,declared,legacyReceipt)
@@ -171,14 +176,23 @@ data class AudienceDeviceStatus(val account: String,val device: String,val decis
     companion object {
         fun parse(value: WireObject,account: String,device: String,nonce: String,operation: WireObject?=null): AudienceDeviceStatus {
             val fields=setOf("protocol","account_id","device_id","request_nonce","audience","renewal_available","guardian_review_available","next_step","guardian_request","authority_expires_at")+(if(operation==null)emptySet() else setOf("renewal"))
-            if(value.keys!=fields || value["protocol"]!="lovelies-audience-device-v1" || value["account_id"]!=account || value["device_id"]!=device || value["request_nonce"]!=nonce || value["renewal_available"] !is Boolean || value["guardian_review_available"] !is Boolean || value["next_step"] !in setOf("face_login","profile_recovery","guardian_review","audience_review"))throw LiveFailure("audience_response_invalid")
-            val decision=AudienceDecision.parse(value["audience"])
+            val legacy=value["protocol"]=="lovelies-audience-device-legacy-v1"
+            if(value.keys!=fields || !legacy && value["protocol"]!="lovelies-audience-device-v1" || value["account_id"]!=account || value["device_id"]!=device || value["request_nonce"]!=nonce || value["renewal_available"] !is Boolean || value["guardian_review_available"] !is Boolean || value["next_step"] !in setOf("face_login","profile_recovery","guardian_review","audience_review"))throw LiveFailure("audience_response_invalid")
+            val decision=AudienceDecision.parse(value["audience"],signedLegacyDevice=legacy)
             val authority=AudienceProtocol.date(value["authority_expires_at"])
-            if(authority!=null && (decision.status!="eligible" || decision.reviewRequired || decision.nextReview==null || authority>decision.nextReview))throw LiveFailure("audience_response_invalid")
+            if(authority!=null && (decision.status!="eligible" || decision.reviewRequired || !legacy && decision.nextReview==null || decision.nextReview!=null && authority>decision.nextReview))throw LiveFailure("audience_response_invalid")
             if(value["renewal_available"]==true && (decision.atLeast13!=true || decision.guardianRequired!=false) || value["guardian_review_available"]==true && (decision.atLeast13!=true || decision.guardianRequired!=true))throw LiveFailure("audience_response_invalid")
             val request=value["guardian_request"]?.let(AudienceDeviceGuardianRequest::parse)
             if(decision.guardianRequired!=true && request!=null)throw LiveFailure("audience_response_invalid")
             if(authority!=null && decision.guardianRequired==true && (request==null || request.state!="approved" || authority>request.expires))throw LiveFailure("audience_response_invalid")
+            if(legacy) {
+                if(operation!=null || value["renewal_available"]==true || value["guardian_review_available"]==true || value["next_step"]=="audience_review")throw LiveFailure("audience_response_invalid")
+                if(value["next_step"]=="face_login") {
+                    val current=authority?.let { it>System.currentTimeMillis() } ?: (decision.guardianRequired==false && decision.nextReview==null)
+                    if(decision.atLeast13!=true || decision.status!="eligible" || decision.needsReview() || !current)throw LiveFailure("audience_response_invalid")
+                } else if(authority!=null)throw LiveFailure("audience_response_invalid")
+                if(decision.status=="eligible" && decision.guardianRequired==true && (request?.state!="approved" || request.expires<=System.currentTimeMillis()))throw LiveFailure("audience_response_invalid")
+            }
             val next=operation?.let { AudienceProtocol.renewalReceipt(value["renewal"],it,decision.version) }
             if(operation?.get("guardian_required")==true && decision.version==NativeProtocol.integer(operation["expected_version"],1)+1 && request?.id!=NativeProtocol.obj(value["renewal"])["guardian_request_id"])throw LiveFailure("audience_response_invalid")
             return AudienceDeviceStatus(account,device,decision,value["renewal_available"] as Boolean,value["guardian_review_available"] as Boolean,value["next_step"] as String,request,next,authority)
@@ -637,18 +651,23 @@ class CloudflareRepository private constructor(suppliedContext: Context?,endpoin
         storage.clear();storage.putAll(candidate);scope
     }
     private fun json(path: String,scope: SessionScope=currentScope(),token: String?=credentials?.token,method: String="GET",body: WireObject?=null,expectedStatus: Int?=null,
-        beforeWrite: (()->Unit)?=null,onWriteAttempt: (()->Unit)?=null,headers: Map<String,String> = emptyMap()): WireObject {
+        beforeWrite: (()->Unit)?=null,onWriteAttempt: (()->Unit)?=null,headers: Map<String,String> = emptyMap(), accept: String?=null): WireObject {
+        val requestHeaders=if(accept==null)headers else headers+mapOf("Accept" to accept)
         boundary?.takeUnless { it.useNetwork }?.let { injected ->
             fence.assert(scope)
             if(body!=null) {
                 if(beforeWrite!=null)injected.beforeJsonWrite?.invoke()
                 beforeWrite?.invoke();fence.assert(scope);onWriteAttempt?.invoke()
             }
-            return (if(headers.isEmpty())injected.json(path,scope,token,method,body,expectedStatus)
-                else (injected.headerJson ?: throw LiveFailure("download_header_boundary_unavailable"))(path,scope,token,method,body,expectedStatus,headers)).also { fence.assert(scope);if(it["access_token"]!=null)authorityStorage.assertResponse(body,it,scope) }
+            val response=when {
+                requestHeaders.isNotEmpty() && injected.headerJson!=null -> injected.headerJson.invoke(path,scope,token,method,body,expectedStatus,requestHeaders)
+                headers.isEmpty() -> injected.json(path,scope,token,method,body,expectedStatus)
+                else -> throw LiveFailure("download_header_boundary_unavailable")
+            }
+            return response.also { fence.assert(scope);if(it["access_token"]!=null)authorityStorage.assertResponse(body,it,scope) }
         }
         val bytes=body?.let { NativeProtocol.canonical(it).toByteArray(Charsets.UTF_8) }
-        val response=try { transport.request(path,scope,token,method,bytes,headers=headers,expectedStatus=expectedStatus,beforeWrite=beforeWrite,onWriteAttempt=onWriteAttempt) } finally { bytes?.fill(0) }
+        val response=try { transport.request(path,scope,token,method,bytes,headers=requestHeaders,expectedStatus=expectedStatus,beforeWrite=beforeWrite,onWriteAttempt=onWriteAttempt) } finally { bytes?.fill(0) }
         try { fence.assert(scope);return jsonMap(JSONObject(response.toString(Charsets.UTF_8))).also { if(it["access_token"]!=null)authorityStorage.assertResponse(body,it,scope) } }
         catch(error: LiveFailure) { throw error } catch(error: Exception) { throw LiveFailure("response_invalid") }
         finally { response.fill(0) }
@@ -1335,7 +1354,8 @@ class CloudflareRepository private constructor(suppliedContext: Context?,endpoin
         val envelope=mapOf("protocol" to "lovelies-audience-device-v1","step" to step)+fields
         val signature=vault.sign(owner.alias,envelope)
         if(audienceDeviceOwner(scope)!=owner)throw LiveFailure("audience_operation_scope_changed")
-        val response=json("/auth/face/audience/$step",scope,null,"POST",fields+mapOf("device_signature" to signature),200)
+        val accept=if(step=="status")"application/vnd.lovelies.audience-device-legacy-v1+json, application/json" else null
+        val response=json("/auth/face/audience/$step",scope,null,"POST",fields+mapOf("device_signature" to signature),200,accept=accept)
         if(audienceDeviceOwner(scope)!=owner)throw LiveFailure("audience_operation_scope_changed")
         return AudienceDeviceStatus.parse(response,owner.account,owner.device,nonce,operation)
     }

@@ -17,3 +17,16 @@ export async function databaseReadiness(db: Database): Promise<{version: number 
   const version = row?.version ?? null;
   return {version, ready: version === currentSchemaVersion && row?.canonical === true};
 }
+
+/** The older product schema shares version numbers with the hosted lineage. */
+export async function productSchemaReadiness(db: Database): Promise<{version: number | null; ready: boolean}> {
+  const row = await db.one<{version:number|null; canonical:boolean}>(`
+    SELECT MAX(version) AS version,
+      array_agg(version ORDER BY version) IS NOT DISTINCT FROM ARRAY(SELECT generate_series(7::bigint,19::bigint))
+      AND to_regclass('lovelies_private.managed_auth_bindings') IS NOT NULL
+      AND to_regclass('lovelies_private.privacy_export_chunks') IS NOT NULL
+      AND to_regclass('lovelies_private.operator_capability_grants') IS NOT NULL
+      AND to_regclass('lovelies_private.download_v2_operations') IS NULL AS canonical
+    FROM lovelies_private.schema_versions`);
+  return {version:row?.version??null,ready:row?.version===19 && row.canonical===true};
+}

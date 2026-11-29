@@ -3,7 +3,8 @@ import { audienceProjection } from './audience.ts';
 import { accountRoles, base64url, decodeBase64url } from './auth.ts';
 import { cancelDeviceLifecycle, unusedPendingConsents } from './face-profile.ts';
 import { executeOperation, prepareOperation } from './operations.ts';
-import { requireOperator } from './operators.ts';
+import { readOperator, requireOperator } from './operators.ts';
+import { hasOperatorCapability, type OperatorCapability } from './operator-capabilities.ts';
 import { sessionRetirementScope, type RetirementSession } from './session-retirement.ts';
 import { ApiError, jsonBody, ok, stable, uuid, type Actor, type AppContext } from './types.ts';
 type Account = {
@@ -33,7 +34,9 @@ const accountFields = 'a.id,a.name,a.roles_json,a.identity_state,a.disabled_at,a
 // This is session-record validity, including refreshable sessions, rather than
 // an assertion that a particular access token remains in the user's possession.
 // Keep the profile/consent/device predicates aligned with assertEnrollmentActor.
-const sessionAuthority = `a.disabled_at IS NULL AND s.revoked_at IS NULL
+const sessionAuthority = (ctx: AppContext) => `a.disabled_at IS NULL AND s.revoked_at IS NULL
+  ${ctx.productSchema === 19 ? `AND (clock.managed_auth_required=0 OR EXISTS(SELECT 1 FROM managed_auth_bindings m WHERE m.local_session_id=s.id AND m.account_id=s.account_id
+    AND m.state='bound' AND m.incarnation_id=(SELECT incarnation_id FROM restore_control WHERE singleton=1) AND managed_auth_session_current(m.auth_user_id,m.auth_session_id,clock.now)))` : ''}
   AND s.refresh_consumed_at IS NULL AND s.auth_epoch=a.auth_epoch
   AND s.auth_method=a.identity_state AND (
     (s.auth_method='anonymous' AND json_array_length(a.roles_json)=1
@@ -49,7 +52,7 @@ const sessionAuthority = `a.disabled_at IS NULL AND s.revoked_at IS NULL
         AND c.policy_version=clock.policy
         AND (c.profile_revision IS NULL OR c.profile_revision=p.revision)
         AND d.status='active' AND d.revision=s.device_revision)))`;
-const summaryFields = `${accountFields},
+const summaryFields = (ctx: AppContext) => `${accountFields},
   CASE WHEN a.disabled_at IS NOT NULL OR NOT EXISTS(
     SELECT 1 FROM face_profiles p WHERE p.account_id=a.id AND p.status='active') THEN 'absent'
     WHEN EXISTS(SELECT 1 FROM face_profile_states fs WHERE fs.account_id=a.id AND fs.matching_paused=1) THEN 'paused'
@@ -59,7 +62,7 @@ const summaryFields = `${accountFields},
         AND c.policy_version=clock.photo_policy AND (c.expires_at IS NULL OR c.expires_at>clock.now)) THEN 'active'
     ELSE NULL END matching_status,
   (SELECT count(*) FROM sessions s WHERE s.account_id=a.id
-    AND s.refresh_expires_at>clock.now AND ${sessionAuthority}) active_sessions,
+    AND s.refresh_expires_at>clock.now AND ${sessionAuthority(ctx)}) active_sessions,
   (SELECT count(*) FROM support_requests r WHERE r.account_id=a.id
     AND r.status IN('open','under_review')) open_support,
   (SELECT count(*) FROM safety_reports r WHERE (r.reporter_id=a.id OR r.subject_id=a.id)
@@ -67,19 +70,29 @@ const summaryFields = `${accountFields},
   (SELECT count(*) FROM privacy_requests r WHERE r.subject_id=a.id
     AND r.status IN('pending_approval','approved','queued','processing','failed')
     AND (r.request_type='delete' OR r.expires_at>clock.now OR r.metadata_erased_at IS NOT NULL)) pending_privacy`;
-const clockSql = 'WITH clock AS (SELECT ? AS now,? AS policy,? AS photo_policy)';
+const clockSql = 'WITH clock AS (SELECT ? AS now,? AS policy,? AS photo_policy,? AS managed_auth_required)';
 const clockValues = (ctx: AppContext): [
     number,
     string,
-    string
-] => [ctx.now(), ctx.env.FACE_AUTH_POLICY_VERSION ?? '', ctx.env.PHOTO_CONSENT_POLICY_VERSION ?? ctx.env.PHOTO_MODEL_VERSION ?? ''];
+    string,
+    number
+] => [ctx.now(), ctx.env.FACE_AUTH_POLICY_VERSION ?? '', ctx.env.PHOTO_CONSENT_POLICY_VERSION ?? ctx.env.PHOTO_MODEL_VERSION ?? '',ctx.env.APP_ENV==='test'&&!ctx.env.MANAGED_AUTH?0:1];
+type CaseCounts = {open_support:number|null;open_reports:number|null;pending_privacy:number|null};
+function permittedCaseCounts(counts: CaseCounts, capabilities: readonly OperatorCapability[]): CaseCounts {
+    return {
+        open_support:capabilities.includes('support.read')?counts.open_support:null,
+        open_reports:capabilities.includes('safety.read')?counts.open_reports:null,
+        pending_privacy:capabilities.includes('privacy.read')?counts.pending_privacy:null,
+    };
+}
 function summary(row: Account) {
+    const counts: CaseCounts = {open_support:row.open_support,open_reports:row.open_reports,pending_privacy:row.pending_privacy};
     return {
         id: row.id, name: row.disabled_at === null ? row.name : '', identity_state: row.identity_state,
         status: row.disabled_at === null ? 'active' : 'deleted', roles: row.disabled_at === null ? accountRoles(row.roles_json) : [],
         matching_status: row.matching_status,
         created_at: row.created_at, active_sessions: row.active_sessions,
-        open_support: row.open_support, open_reports: row.open_reports, pending_privacy: row.pending_privacy,
+        ...counts,
     };
 }
 function filters(params: URLSearchParams): Filters {
@@ -115,8 +128,7 @@ async function audit(ctx: AppContext, actor: Actor, action: string, subject: str
 }
 async function listUsers(params: URLSearchParams, ctx: AppContext, actor: Actor): Promise<Response> {
     const filter = filters(params), cursor = readCursor(params.get('cursor'), filter);
-    return ok((await ctx.db.transaction(async () => {
-        (await requireOperator(ctx, actor));
+    return ok((await readOperator(ctx, actor, 'users.read', async () => {
         const where: string[] = [], values: (string | number)[] = [];
         if (filter.status === 'deleted')
             where.push('a.disabled_at IS NOT NULL');
@@ -135,14 +147,14 @@ async function listUsers(params: URLSearchParams, ctx: AppContext, actor: Actor)
             where.push('(a.created_at<? OR (a.created_at=? AND a.id>?))');
             values.push(cursor.created_at, cursor.created_at, cursor.id);
         }
-        const rows = (await ctx.db.all<Account>(`${clockSql} SELECT ${summaryFields} FROM accounts a CROSS JOIN clock
+        const rows = (await ctx.db.all<Account>(`${clockSql} SELECT ${summaryFields(ctx)} FROM accounts a CROSS JOIN clock
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY a.created_at DESC,a.id LIMIT ?`, ...clockValues(ctx), ...values, filter.limit + 1));
         const hasMore = rows.length > filter.limit, page = rows.slice(0, filter.limit), last = page.at(-1);
         const next = hasMore && last ? base64url(new TextEncoder().encode(stable({ ...filter, id: last.id, created_at: last.created_at }))) : null;
         // Search text may itself contain personal information; never put it in audit.
         (await audit(ctx, actor, 'admin.users.list', null, null, { returned: page.length }));
         return { users: page.map(summary), page: { limit: filter.limit, has_more: hasMore, next_cursor: next } };
-    })));
+    },(value,capabilities)=>({...value,users:value.users.map(user=>({...user,...permittedCaseCounts(user,capabilities)}))}))));
 }
 type AccountSection = 'sessions' | 'support' | 'safety' | 'privacy' | 'history';
 async function accountSection(id: string, kind: AccountSection, params: URLSearchParams, ctx: AppContext) {
@@ -161,10 +173,10 @@ async function accountSection(id: string, kind: AccountSection, params: URLSearc
         const status = adminStatus(page.status, 'status', ['active', 'refreshable']);
         const result = await selectAdminPage(ctx, page, { select: '*', from: `(SELECT s.id,s.auth_method,s.created_at,s.expires_at,
             CASE WHEN s.revoked_at IS NOT NULL OR s.refresh_consumed_at IS NOT NULL THEN 'revoked'
-              WHEN s.refresh_expires_at<=clock.now THEN 'expired' WHEN NOT (${sessionAuthority}) THEN 'revoked'
+              WHEN s.refresh_expires_at<=clock.now THEN 'expired' WHEN NOT (${sessionAuthority(ctx)}) THEN 'revoked'
               WHEN s.expires_at>clock.now THEN 'active' ELSE 'refreshable' END status,
-            CASE WHEN s.refresh_expires_at>clock.now AND ${sessionAuthority} THEN 0 ELSE 1 END queue_rank
-            FROM sessions s JOIN accounts a ON a.id=s.account_id CROSS JOIN (SELECT ? AS now,? AS policy,? AS photo_policy) clock
+            CASE WHEN s.refresh_expires_at>clock.now AND ${sessionAuthority(ctx)} THEN 0 ELSE 1 END queue_rank
+            FROM sessions s JOIN accounts a ON a.id=s.account_id CROSS JOIN (SELECT ? AS now,? AS policy,? AS photo_policy,? AS managed_auth_required) clock
             WHERE a.id=?) entries`, where: [search.clause, status.clause],
             values: [...clockValues(ctx), id, ...search.values, ...status.values] });
         // The ranking field only drives continuation, not an authorization claim.
@@ -200,55 +212,65 @@ async function accountSection(id: string, kind: AccountSection, params: URLSearc
             SELECT id FROM sessions WHERE account_id=?))`, search.clause],
         values: [id, id, id, id, id, id, id, ...search.values] });
 }
+async function userDetail(id: string, ctx: AppContext, actor: Actor): Promise<Response> {
+    return ok((await readOperator(ctx, actor, 'users.read', async () => {
+        const account = (await ctx.db.one<Account>(`${clockSql} SELECT ${summaryFields(ctx)} FROM accounts a CROSS JOIN clock WHERE a.id=?`, ...clockValues(ctx), id));
+        if (!account)
+            throw new ApiError(404, 'account_not_found');
+        const empty = () => ({items:[] as Record<string,any>[],page:{limit:limits.cases_per_kind,total:0,has_more:false,next_cursor:null as string|null,sort:'newest' as const}});
+        const visible = {support: await hasOperatorCapability(ctx,actor.accountId,'support.read'), safety: await hasOperatorCapability(ctx,actor.accountId,'safety.read'), privacy: await hasOperatorCapability(ctx,actor.accountId,'privacy.read')};
+        const sections = {
+            sessions: await accountSection(id,'sessions',new URLSearchParams(),ctx),
+            support: visible.support ? await accountSection(id,'support',new URLSearchParams(),ctx) : empty(),
+            safety: visible.safety ? await accountSection(id,'safety',new URLSearchParams(),ctx) : empty(),
+            privacy: visible.privacy ? await accountSection(id,'privacy',new URLSearchParams(),ctx) : empty(),
+            history: actor.roles.includes('admin') ? await accountSection(id,'history',new URLSearchParams(),ctx) : empty(),
+        };
+        const sessions=sections.sessions.items,support=sections.support.items,safety=sections.safety.items,privacy=sections.privacy.items,history=sections.history.items;
+        (await audit(ctx, actor, 'admin.user.read', id, id));
+        return { user: summary(account), audience: await audienceProjection(ctx, id), sessions: sessions.slice(0, limits.sessions),
+            cases: { support: support.slice(0, limits.cases_per_kind), safety: safety.slice(0, limits.cases_per_kind), privacy: privacy.slice(0, limits.cases_per_kind) },
+            history: history.slice(0, limits.history), limits,
+            pages:Object.fromEntries(Object.entries(sections).map(([kind,result])=>[kind,result.page])),
+            redacted_sections: [...Object.entries(visible).filter(([,allowed])=>!allowed).map(([name])=>name), ...(actor.roles.includes('admin')?[]:['history'])],
+            has_more: { sessions: sections.sessions.page.has_more, support: sections.support.page.has_more,
+                safety: sections.safety.page.has_more, privacy: sections.privacy.page.has_more, history: sections.history.page.has_more } };
+    }, (value, capabilities) => {
+        // A previously fetched case remains private if its secondary permission
+        // expires during another query or transaction completion. Do not expose
+        // case counts through pagination, or imply an unfetched section is full.
+        const visible = {
+            support: capabilities.includes('support.read') && !value.redacted_sections.includes('support'),
+            safety: capabilities.includes('safety.read') && !value.redacted_sections.includes('safety'),
+            privacy: capabilities.includes('privacy.read') && !value.redacted_sections.includes('privacy'),
+        };
+        return { ...value, user:{...value.user,...permittedCaseCounts(value.user,capabilities)},
+            pages:Object.fromEntries(Object.entries(value.pages).filter(([kind])=>!['support','safety','privacy'].includes(kind)||visible[kind as keyof typeof visible])),
+            cases: { support: visible.support ? value.cases.support : [], safety: visible.safety ? value.cases.safety : [],
+                privacy: visible.privacy ? value.cases.privacy : [] },
+            redacted_sections: [...Object.entries(visible).filter(([,allowed]) => !allowed).map(([name]) => name),
+                ...(value.redacted_sections.includes('history') ? ['history'] : [])],
+            has_more: { ...value.has_more, support: visible.support && value.has_more.support,
+                safety: visible.safety && value.has_more.safety, privacy: visible.privacy && value.has_more.privacy },
+        };
+    })));
+}
 async function userSection(id: string, kind: AccountSection, params: URLSearchParams, ctx: AppContext, actor: Actor): Promise<Response> {
-    const section = await ctx.db.transaction(async () => {
-        await requireOperator(ctx, actor);
+    return ok(await readOperator(ctx,actor,'users.read',async()=>{
+        const capability=kind==='support'?'support.read':kind==='safety'?'safety.read':kind==='privacy'?'privacy.read':undefined;
+        if(kind==='history')await requireOperator(ctx,actor);
+        else if(capability)await requireOperator(ctx,actor,false,capability);
         if (!await ctx.db.one('SELECT id FROM accounts WHERE id=?', id)) throw new ApiError(404, 'account_not_found');
         const result = await accountSection(id, kind, params, ctx);
-        await audit(ctx, actor, 'admin.user.' + kind + '.list', id, id);
-        await requireOperator(ctx, actor);
-        return { ...result, user_id: id, section: kind };
-    });
-    await requireOperator(ctx, actor);
-    return ok(section);
-}
-async function userDetail(id: string, ctx: AppContext, actor: Actor): Promise<Response> {
-    const detail = await ctx.db.transaction(async () => {
-        await requireOperator(ctx, actor);
-        const account = await ctx.db.one<Account>(`${clockSql} SELECT ${summaryFields} FROM accounts a CROSS JOIN clock WHERE a.id=?`, ...clockValues(ctx), id);
-        if (!account) throw new ApiError(404, 'account_not_found');
-        const params = new URLSearchParams();
-        const sessions = await accountSection(id, 'sessions', params, ctx);
-        const support = await accountSection(id, 'support', params, ctx);
-        const safety = await accountSection(id, 'safety', params, ctx);
-        const privacy = await accountSection(id, 'privacy', params, ctx);
-        const history = await accountSection(id, 'history', params, ctx);
-        const sections = { sessions, support, safety, privacy, history };
-        const audience = await audienceProjection(ctx, id);
-        await audit(ctx, actor, 'admin.user.read', id, id);
-        await requireOperator(ctx, actor);
-        return { user: summary(account), audience, sessions: sessions.items,
-            cases: { support: support.items, safety: safety.items, privacy: privacy.items },
-            history: history.items, limits,
-            pages: Object.fromEntries(Object.entries(sections).map(([name, result]) => [name, result.page])),
-            has_more: Object.fromEntries(Object.entries(sections).map(([name, result]) => [name, result.page.has_more])) };
-    });
-    await requireOperator(ctx, actor);
-    return ok(detail);
-}
-async function requireFreshFace(ctx: AppContext, actor: Actor): Promise<void> {
-    (await requireOperator(ctx, actor));
-    // Refresh rotates created_at without comparing a face. Require a completed
-    // login challenge overlapping this session's issuance and exact authority.
-    // An older session cannot borrow another session's later face verification.
-    const proof = (await ctx.db.one(`SELECT c.id FROM auth_challenges c JOIN sessions s ON s.id=?
-    WHERE c.account_id=s.account_id AND c.device_id=s.device_id AND c.device_revision=s.device_revision
-      AND c.profile_revision=s.face_profile_revision AND c.profile_auth_epoch=s.face_profile_epoch
-      AND c.auth_epoch=s.auth_epoch AND c.consent_id=s.face_consent_id
-      AND c.purpose='login' AND c.status='used' AND c.used_at>=? AND c.used_at<=?
-      AND c.created_at<=s.created_at AND c.used_at>=s.created_at LIMIT 1`, actor.sessionId, ctx.now() - 300000, ctx.now()));
-    if (!proof)
-        throw new ApiError(403, 'fresh_face_authentication_required');
+        await audit(ctx, actor, 'admin.user.' + kind + '.list', id, id, { returned: result.items.length });
+        if(kind==='history')await requireOperator(ctx,actor);
+        else if(capability)await requireOperator(ctx,actor,false,capability);
+        return {...result,user_id:id,section:kind};
+    },(value,capabilities)=>{
+        const required=kind==='support'?'support.read':kind==='safety'?'safety.read':kind==='privacy'?'privacy.read':undefined;
+        if(required&&!capabilities.includes(required))throw new ApiError(403,'operator_capability_required');
+        return value;
+    }));
 }
 async function manageableAccount(ctx: AppContext, actor: Actor, id: string): Promise<void> {
     const target = (await ctx.db.one<{
@@ -271,7 +293,7 @@ async function manageableAccount(ctx: AppContext, actor: Actor, id: string): Pro
         throw new ApiError(403, 'self_management_forbidden');
 }
 async function revokeSession(request: Request, id: string, ctx: AppContext, actor: Actor): Promise<Response> {
-    (await requireFreshFace(ctx, actor));
+    (await requireOperator(ctx, actor, true, 'users.sessions.revoke'));
     const body = await jsonBody(request, 4096);
     if (Object.keys(body).some(key => !['session_id', 'reason', 'operation_key'].includes(key)) ||
         typeof body.reason !== 'string' || body.reason.trim().length < 3 || body.reason.trim().length > 1000 ||
@@ -282,7 +304,7 @@ async function revokeSession(request: Request, id: string, ctx: AppContext, acto
     return ok((await ctx.db.transaction(async () => {
         // These guards also run for an idempotent replay, before executeOperation
         // can return its stored receipt. Deletion/demotion never restores authority.
-        (await requireFreshFace(ctx, actor));
+        (await requireOperator(ctx, actor, true, 'users.sessions.revoke'));
         (await manageableAccount(ctx, actor, id));
         return (await executeOperation(ctx, actor, intent, async restore => {
             const session = await ctx.db.one<RetirementSession>(`SELECT id,account_id,auth_method,auth_epoch,device_id,device_revision,
@@ -303,13 +325,12 @@ async function revokeSession(request: Request, id: string, ctx: AppContext, acto
                 ];
                 const ordered = [...new Map(facts.map(fact => [stable(fact), fact])).entries()]
                     .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, fact]) => fact);
-                if (ordered.length > 32)
-                    throw new ApiError(503, 'admin_session_restriction_capacity');
                 // executeOperation owns the stable identity and has already
                 // checked the original SQL receipt before this new callback.
+                if (ctx.productSchema !== 19 && ordered.length > 32) throw new ApiError(503, 'admin_session_restriction_capacity');
                 for (const fact of ordered)
                     await restore.restrict(fact.kind, fact.scope);
-                await requireFreshFace(ctx, actor);
+                await requireOperator(ctx, actor, true, 'users.sessions.revoke');
                 await manageableAccount(ctx, actor, id);
                 const current = await ctx.db.one<RetirementSession>(`SELECT id,account_id,auth_method,auth_epoch,device_id,device_revision,
                     revoked_at,refresh_consumed_at,created_at FROM sessions WHERE id=? AND account_id=?`, sessionId, id);
@@ -332,7 +353,7 @@ export async function handleAdminUsers(request: Request, ctx: AppContext): Promi
     if (path !== '/admin/users' && !path.startsWith('/admin/users/'))
         return null;
     const actor = await ctx.authenticate(request);
-    (await requireOperator(ctx, actor));
+    (await requireOperator(ctx, actor, false, path.endsWith('/sessions/revoke') ? 'users.sessions.revoke' : 'users.read'));
     if (path === '/admin/users') {
         if (request.method !== 'GET')
             throw new ApiError(405, 'method_not_allowed');

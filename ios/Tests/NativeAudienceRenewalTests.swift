@@ -66,6 +66,9 @@ private actor ReviewTransport: NativeTransport {
         guard request.value(forHTTPHeaderField: "Authorization") == nil else { throw NativeAPIError.invalidResponse }
         if path == "/auth/face/policy" { return try response(.object(["protocol": .string("lovelies-face-auth-v1"), "available": .bool(true), "policy_version": .string(reviewPolicy)])) }
         guard request.httpMethod == "POST", let data = request.httpBody, let input = try WireValue.decoded(data).object else { throw NativeAPIError.invalidResponse }
+        if path == "/auth/face/audience/status" {
+            guard request.value(forHTTPHeaderField: "Accept") == "application/vnd.lovelies.audience-device-legacy-v1+json, application/json" else { throw NativeAPIError.invalidResponse }
+        }
         let body = WireValue.object(input); sent.append(body)
         let profile = path.hasPrefix("/auth/face/profile/")
         let step = path.hasPrefix("/auth/face/profile/control/") ? (path.hasSuffix("/status") ? "control-status" : "control-renew") : String(path.split(separator: "/").last!)
@@ -137,6 +140,27 @@ private actor ReviewTransport: NativeTransport {
         return (BackendRepository(origin: reviewOrigin, transport: transport, secrets: secrets, signer: signer), secrets, signer, transport, device)
     }
     static func main() async throws {
+        do {
+            let nonce = UUID().uuidString.lowercased()
+            var decision = reviewDecision(expired: false).object!
+            decision["source"] = .string("legacy_declaration")
+            decision["declared_at"] = reviewDate(Date().addingTimeInterval(-400 * 86400))
+            decision["next_review_at"] = .null
+            var wire: [String: WireValue] = ["protocol": .string("lovelies-audience-device-legacy-v1"), "account_id": .string(reviewAccount),
+                "device_id": .string(reviewDeviceID), "request_nonce": .string(nonce), "audience": .object(decision),
+                "renewal_available": .bool(false), "guardian_review_available": .bool(false), "guardian_request": .null,
+                "next_step": .string("profile_recovery"), "authority_expires_at": .null]
+            func parse() throws -> NativeAudienceDeviceStatus { try NativeAudienceDeviceStatus(.object(wire), account: reviewAccount, device: reviewDeviceID, nonce: nonce) }
+            let recovery = try parse()
+            try require(recovery.decision.status == .eligible && !recovery.decision.needsReview() && recovery.authorityExpiry == nil && recovery.nextStep == "profile_recovery", "Restricted recovery lost its declaration or acquired authority")
+            wire["next_step"] = .string("face_login")
+            try require(try parse().decision.nextReviewAt == nil, "Open-ended adult login acquired an annual deadline")
+            decision["status"] = .string("suspended"); wire["audience"] = .object(decision)
+            try await rejects("Suspended legacy account acquired face login") { _ = try parse() }
+            decision["status"] = .string("eligible"); wire["audience"] = .object(decision)
+            wire["protocol"] = .string("lovelies-audience-device-v1")
+            try await rejects("V19 accepted the legacy deadline exemption") { _ = try parse() }
+        }
         for (status, code) in [(409, "operation_recovered_without_result"), (410, "operation_retired_by_recovery")] {
             let (terminal, terminalSecrets, terminalSigner, terminalTransport, _) = try make()
             await terminalTransport.failMutation(status: status, code: code)

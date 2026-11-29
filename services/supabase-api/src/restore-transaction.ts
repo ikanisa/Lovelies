@@ -4,6 +4,7 @@ import { RESTORE_PROJECT_ID, RESTORE_REQUEST_BYTES, validateRestoreRestrictionEv
   type RestoreOperationInput, type RestoreRestrictionEvent } from './restore-journal.ts';
 
 export type RestoreOperationIdentity = Readonly<Pick<RestoreOperationInput, 'operation_id' | 'input_hash' | 'allocations'>>;
+export const MAX_RESTORE_MANIFEST_EVENTS = 256;
 export interface RestoreTransactionScope {
   operation(identity: RestoreOperationIdentity): void;
   download(descriptor: DownloadDescriptor): void;
@@ -62,10 +63,10 @@ export class RestoreTransactionCollector implements RestoreTransactionScope {
   #download: DownloadDescriptor | undefined;
   #events: Promise<RestoreRestrictionEvent>[] = [];
   #closed = false; #failed = false;
-  readonly #readOnly: boolean; readonly #explicitIntent: boolean;
+  readonly #readOnly: boolean; readonly #explicitIntent: boolean; readonly #chunked: boolean;
   readonly scope: RestoreTransactionScope;
-  constructor(readOnly = false, explicitIntent = false) {
-    this.#readOnly = readOnly; this.#explicitIntent = explicitIntent;
+  constructor(readOnly = false, explicitIntent = false, productSchema?: 19) {
+    this.#readOnly = readOnly; this.#explicitIntent = explicitIntent; this.#chunked = productSchema === 19;
     // Domain callbacks receive this frozen port, never seal/close controls.
     this.scope = Object.freeze({ operation: (value: RestoreOperationIdentity) => this.operation(value),
       download:(value:DownloadDescriptor)=>this.download(value),
@@ -91,7 +92,7 @@ export class RestoreTransactionCollector implements RestoreTransactionScope {
   restrict(kind: RestoreRestrictionEvent['kind'], scope: Readonly<Record<string, string>>): Promise<void> {
     this.#open();
     try {
-      if (!this.#identity || this.#download || this.#events.length >= 32) return invalid();
+      if (!this.#identity || this.#download || this.#events.length >= (this.#chunked ? MAX_RESTORE_MANIFEST_EVENTS : 32)) return invalid();
       // Validate/copy before the first await; caller mutation cannot change scope.
       const value = validateRestoreRestrictionEvent({ version: 1, project_id: RESTORE_PROJECT_ID,
         operation_id: this.#identity.operation_id, kind, scope });
@@ -116,7 +117,8 @@ export class RestoreTransactionCollector implements RestoreTransactionScope {
     const events = await Promise.all(this.#events);
     if (this.#failed) return invalid();
     const manifest = Object.freeze({ ...this.#identity, events: Object.freeze(events), ...(this.#download?{download:this.#download}:{}) });
-    if (new TextEncoder().encode(stable(manifest)).byteLength > RESTORE_REQUEST_BYTES) return invalid();
+    // The v19 journal transmits ordinary manifests in independently verified chunks.
+    if ((!this.#chunked || this.#download) && new TextEncoder().encode(stable(manifest)).byteLength > RESTORE_REQUEST_BYTES) return invalid();
     return manifest;
   }
 }

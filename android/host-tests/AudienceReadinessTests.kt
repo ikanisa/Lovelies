@@ -46,7 +46,7 @@ private class AudienceFixture {
     var controlExpiry=System.currentTimeMillis()-60_000;val controlBinding="c".repeat(64)
     val controlReceipts=linkedMapOf<String,WireObject>();var controlRecord:FaceLifecycleJournal?=null
     fun session(owner:String=a)=LiveCredentials(owner,"fixture-session","fixture-refresh","anonymous",System.currentTimeMillis()+3600_000,emptyMap())
-    fun create(actor:LiveCredentials?=null):CloudflareRepository=CloudflareRepository(origin,RepositoryBoundary(vault=vault,initialStorage=vault.value,initialSession=actor,json={path,_,bearer,method,body,_ ->
+    private val json:RepositoryJsonBoundary={path,_,bearer,method,body,_ ->
         calls+=path to body
         when {
             path=="/auth/face/policy"->mapOf("protocol" to "lovelies-face-auth-v1","available" to true,"policy_version" to servedPolicy)
@@ -122,7 +122,12 @@ private class AudienceFixture {
             }
             else->error("Unexpected fixture request $method $path")
         }
-    }))
+    }
+    fun create(actor:LiveCredentials?=null):CloudflareRepository=CloudflareRepository(origin,RepositoryBoundary(vault=vault,initialStorage=vault.value,initialSession=actor,json=json,
+        headerJson={path,scope,bearer,method,body,status,headers->
+            check(path=="/auth/face/audience/status" && method=="POST" && headers==mapOf("Accept" to "application/vnd.lovelies.audience-device-legacy-v1+json, application/json"))
+            json(path,scope,bearer,method,body,status)
+        }))
     fun installControl() {
         val digest=NativeProtocol.sha256(NativeProtocol.canonical(jwk).toByteArray())
         val meta=FaceLifecycleMetadata.parse(mapOf("protocol" to "lovelies-face-profile-v1","authenticated" to false,"account_id" to a,"device_id" to d,
@@ -136,6 +141,17 @@ fun main()=runBlocking {
     var checks=0
     suspend fun case(name:String,work:suspend ()->Unit) { work();checks++;println("PASS $name") }
     fun fails(work:()->Unit) { check(runCatching(work).isFailure) }
+    case("signed hosted device status separates open declarations, profile recovery and face login") {
+        val row=decision(expired=false)+mapOf("source" to "legacy_declaration","declared_at" to iso(System.currentTimeMillis()-400L*86400000),"next_review_at" to null)
+        val wire=mapOf("protocol" to "lovelies-audience-device-legacy-v1","account_id" to a,"device_id" to d,"request_nonce" to b,
+            "audience" to row,"renewal_available" to false,"guardian_review_available" to false,"guardian_request" to null,"next_step" to "profile_recovery","authority_expires_at" to null)
+        val recovery=AudienceDeviceStatus.parse(wire,a,d,b)
+        check(recovery.decision.status=="eligible" && !recovery.decision.needsReview() && recovery.authorityExpires==null && recovery.nextStep=="profile_recovery")
+        val login=wire+mapOf("next_step" to "face_login")
+        check(AudienceDeviceStatus.parse(login,a,d,b).decision.nextReview==null)
+        fails { AudienceDeviceStatus.parse(login+mapOf("audience" to row+mapOf("status" to "suspended")),a,d,b) }
+        fails { AudienceDeviceStatus.parse(login+mapOf("protocol" to "lovelies-audience-device-v1"),a,d,b) }
+    }
     case("known decisions require finite annual metadata and valid minimized boolean tuples") {
         val row=decision();check(AudienceDecision.parse(row).band=="18_plus")
         for(delta in listOf(mapOf("declared_at" to null),mapOf("next_review_at" to null),mapOf("source" to "invented"),mapOf("at_least_13" to 1),mapOf("at_least_13" to false,"guardian_required" to true),mapOf("next_review_at" to iso(System.currentTimeMillis()+366L*86_400_000))))fails { AudienceDecision.parse(row+delta) }

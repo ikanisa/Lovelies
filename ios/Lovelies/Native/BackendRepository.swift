@@ -1137,9 +1137,9 @@ actor BackendRepository {
         }
         return response
     }
-    private func json(_ path: String, method: String = "GET", body: WireValue? = nil, scope: Scope? = nil, preserveRefreshAuthority: Bool = false) async throws -> WireValue {
+    private func json(_ path: String, method: String = "GET", body: WireValue? = nil, scope: Scope? = nil, preserveRefreshAuthority: Bool = false, headers: [String: String] = [:]) async throws -> WireValue {
         let captured = scope ?? Scope(epoch: epoch, account: nil, token: nil, retirementGeneration: sessionRetirement.snapshot().generation)
-        let value = try WireValue.decoded(await request(path, method: method, body: body, scope: captured, preserveRefreshAuthority: preserveRefreshAuthority).data)
+        let value = try WireValue.decoded(await request(path, method: method, body: body, headers: headers, scope: captured, preserveRefreshAuthority: preserveRefreshAuthority).data)
         try check(captured)
         if value["access_token"].string != nil {
             var retainedRefresh = false
@@ -5193,7 +5193,8 @@ extension BackendRepository {
         let envelope = WireValue.object(fields.merging(["protocol": .string("lovelies-audience-device-v1"), "step": .string(step)]) { _, new in new })
         fields["device_signature"] = .string(try signDevice(envelope.canonical(), alias: owner.keyAlias ?? NativeEnrollmentRecord.keyAlias))
         try checkAudienceDevice(owner, captured: captured)
-        let value = try await json("/auth/face/audience/" + step, method: "POST", body: .object(fields), scope: captured, preserveRefreshAuthority: true)
+        let headers = step == "status" ? ["Accept": "application/vnd.lovelies.audience-device-legacy-v1+json, application/json"] : [:]
+        let value = try await json("/auth/face/audience/" + step, method: "POST", body: .object(fields), scope: captured, preserveRefreshAuthority: true, headers: headers)
         try checkAudienceDevice(owner, captured: captured)
         return try NativeAudienceDeviceStatus(value, account: owner.accountID, device: owner.deviceID, nonce: nonce, operation: operation)
     }

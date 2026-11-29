@@ -28,7 +28,7 @@ function bytes(value: string, size: number): Uint8Array<ArrayBuffer> {
 }
 const aad = (scope: Scope) => encoder.encode(stable({ protocol:'lovelies-managed-auth-custody-v1',
   id:scope.id,account_id:scope.account_id,incarnation_id:scope.incarnation_id,auth_user_id:scope.auth_user_id,auth_session_id:scope.auth_session_id }));
-async function importKey(raw: string, signing: readonly string[]): Promise<CryptoKey> {
+export async function importManagedAuthCustodyKey(raw: string, signing: readonly string[]): Promise<CryptoKey> {
   if(signing.includes(raw))return fail('managed_auth_encryption_configuration');
   const key=bytes(raw,32);
   try{
@@ -56,7 +56,7 @@ async function seal(key: CryptoKey, scope: Scope, input: ManagedTokens): Promise
   try{return {ciphertext:b64(new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad(scope)},key,plain))),iv:b64(iv)};}
   finally{plain.fill(0);iv.fill(0);}
 }
-async function openSeal(key: CryptoKey, row: Row): Promise<ManagedTokens> {
+export async function decryptManagedAuthBinding(key: CryptoKey, row: Row): Promise<ManagedTokens> {
   if(!row.auth_user_id||!row.auth_session_id||!row.ciphertext||!row.iv)return fail('managed_auth_credential_invalid');
   const iv=bytes(row.iv,12),cipher=bytes(row.ciphertext,24576);
   let plain:Uint8Array|undefined;
@@ -84,13 +84,13 @@ async function present(db: Database,row: Row,instant: number): Promise<boolean> 
  * non-idempotent dispatch even if the SQL reservation row is later lost. */
 export async function createSyntheticManagedAuthCustody(config: Config) {
   if(config.environment!=='test')return fail('managed_auth_qualification_only');
-  const {db,now,provider}=config,key=await importKey(config.key,config.signingSecrets??[]);
+  const {db,now,provider}=config,key=await importManagedAuthCustodyKey(config.key,config.signingSecrets??[]);
   const read = (id:string) => db.one<Row>('SELECT * FROM managed_auth_bindings WHERE id=?',id);
   const prepareRow = async (row:Row|null,account:string,operation:'signup'|'refresh'='signup'):Promise<string> => {
     if(!row||row.account_id!==account||row.operation!==operation||row.state!=='prepared'||
       row.retire_after<=now()||(row.tokens_expires_at??0)<=now()||row.incarnation_id!==await lineage(db)||!await present(db,row,now()))
       return fail('managed_auth_preparation_unavailable');
-    await openSeal(key,row);
+    await decryptManagedAuthBinding(key,row);
     return row.id;
   };
   return Object.freeze({
@@ -210,7 +210,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
           AND a.identity_state=s.auth_method AND a.disabled_at IS NULL`,account,registered?'registered_face':'anonymous');
         if(!active||!active.local_session_id||active.incarnation_id!==await lineage(db)||!await present(db,active,now()))
           throw new ApiError(404,'enrollment_recovery_unavailable');
-        await openSeal(key,active);
+        await decryptManagedAuthBinding(key,active);
         if(!registered)await assertNoManagedRefreshDispatch(config.journal,await databaseLineage(db),account,active.local_session_id);
       });
     },
@@ -256,7 +256,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
           return parent;
         });
         db.requireTransactionBoundary();
-        const tokens=validated(await provider.refresh((await openSeal(key,old)).refresh_token));
+        const tokens=validated(await provider.refresh((await decryptManagedAuthBinding(key,old)).refresh_token));
         if(tokens.user_id!==old.auth_user_id||tokens.session_id!==old.auth_session_id)return fail('managed_auth_refresh_identity_changed');
         const encrypted=await seal(key,{id,account_id:account,incarnation_id,auth_user_id:tokens.user_id,auth_session_id:tokens.session_id},tokens);
         await db.transaction(async()=>{
@@ -308,7 +308,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       await db.one("SELECT id FROM managed_auth_bindings WHERE predecessor_session_id=? AND state IN ('creating','prepared','ambiguous','retiring')",row.local_session_id))
       return fail('managed_returning_predecessor_unavailable');
     await assertNoManagedRefreshDispatch(config.journal,await databaseLineage(db),account,row.local_session_id);
-    await openSeal(key,row);
+    await decryptManagedAuthBinding(key,row);
     return row;
   }
   async function transferRegisteredBinding(account:string,predecessor:string,successor:string,method:'anonymous'|'registered_face',device?:string):Promise<void>{
@@ -319,7 +319,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       local.expires_at>(row.tokens_expires_at??0)||!await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND revoked_at IS NOT NULL AND auth_method=?',predecessor,account,method)||
       device&&!(await db.one('SELECT 1 FROM sessions WHERE id=? AND account_id=? AND device_id=? INTERSECT SELECT 1 FROM sessions WHERE id=? AND account_id=? AND device_id=?',predecessor,account,device,successor,account,device)))
       return fail('managed_auth_local_binding_invalid');
-    await openSeal(key,row);
+    await decryptManagedAuthBinding(key,row);
     // The provider identity is unchanged. AES-GCM stays bound to the same
     // binding, account, database incarnation, provider user and session.
     await db.run("UPDATE managed_auth_bindings SET local_session_id=?,retire_after=?,updated_at=? WHERE id=? AND local_session_id=? AND state='bound'",
@@ -361,7 +361,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
         return row;
       });
       db.requireTransactionBoundary();
-      await provider.signOut((await openSeal(key,pending)).access_token);
+      await provider.signOut((await decryptManagedAuthBinding(key,pending)).access_token);
       await db.transaction(async()=>{
         const row=await read(pending.id);
         if(!row||row.state!=='retiring'||row.account_id!==account||row.local_session_id!==session||
@@ -375,7 +375,7 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
   async function currentPredecessor(account:string,session:string,method:SessionMethod='anonymous'):Promise<Row> {
     const row=await db.one<Row>("SELECT * FROM managed_auth_bindings WHERE local_session_id=? AND account_id=? AND state='bound'",session,account);
     if(!row||!await activeLocal(account,session,true,method)||row.incarnation_id!==await lineage(db)||!await present(db,row,now()))return fail('managed_auth_predecessor_unavailable');
-    await openSeal(key,row);
+    await decryptManagedAuthBinding(key,row);
     return row;
   }
   async function checkBound(account:string,session:string,binding?:string,method:'anonymous'|'registered_face'='anonymous'):Promise<void> {
@@ -385,6 +385,6 @@ export async function createSyntheticManagedAuthCustody(config: Config) {
       row.incarnation_id!==await lineage(db)||!await present(db,row,now()))throw new ApiError(401,'managed_auth_session_invalid');
     if(await db.one(`SELECT id FROM managed_auth_bindings WHERE predecessor_session_id=?
       AND state IN ('creating','prepared','ambiguous','retiring')`,session))return fail('managed_auth_refresh_unresolved');
-    await openSeal(key,row);
+    await decryptManagedAuthBinding(key,row);
   }
 }
