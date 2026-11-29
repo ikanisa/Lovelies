@@ -1,12 +1,17 @@
-# iOS reference UI checkpoint — 25 October 2026
+# Historical iOS reference UI checkpoint — 25 October 2026
 
-The current round8 Simulator app, unchanged revision7 UI runner and unsigned
-device Release compile with 205 unchanged inputs. Strict ad-hoc Simulator signing
-passes; 181 app files and 13 runner products are staged. Dylib `b7621c52…050d9e`
+This checkpoint records the October app builds and Simulator runs. The revision
+paths below identify the archived evidence. The maintained source and build
+commands for the baseline and focused cases are in the
+[iOS runner instructions](../../ios/README.md#reproducible-reference-ui-runner).
+
+The October round8 Simulator app, unchanged revision7 UI runner and unsigned
+device Release compiled with 205 unchanged inputs. Strict ad-hoc Simulator signing
+passed. The build staged 181 app files and 13 runner products. Dylib `b7621c52…050d9e`
 contains stable custom-action names and explicit primary photo-action semantics.
 Independent qualification, one preserved app-only update and bounded normal/
-largest named-action checks pass. A separate revision8 runner-only test now
-qualifies one maximum-text filtered-photo coordinate-touch journey. No
+largest named-action checks passed. A separate revision8 runner-only test
+qualified one maximum-text filtered-photo coordinate-touch journey. No
 distribution, hosted, physical-device, spoken or store acceptance follows.
 
 Photo browsing and nonempty/filtered search now announce “Open photo”, including
@@ -20,7 +25,7 @@ selection values/traits, badge labels and view identity. SourcePhotoGrid is byte
 identical to round7. Absent-reference-layout branches are source-scoped only;
 they have no manufactured runtime acceptance.
 
-Current build/source archive:
+The October round8 build and source archive was recorded at
 `/Volumes/PRO-G40/Projects/Lovelies/verification/ios-grouped-ui-round8-20261025/`.
 `build-result.json` SHA256:
 `4a48f5685f480a249cfc88cdd5830a93438ccae799e97af1a2372e2d50773dd0`;
@@ -28,7 +33,7 @@ Current build/source archive:
 `d7be8fd44b0129f53179c29be50333d0898177c1585500ea89e3ebfb0e940449`.
 The five-View freeze is `round8/next-grouped-ui-freeze.json`, SHA256
 `461779cf7ce8b4861af72ada7d5745da8ed2d919d9b6ef86ff330eb8b78ea2f4`.
-The exact QA remains `c9-candidate/revision7-bounded-followup/LoveliesFrontendAudit.swift`,
+The recorded round8 run used `c9-candidate/revision7-bounded-followup/LoveliesFrontendAudit.swift`,
 SHA256 `fd37ced7289a03e2ba99dcd1f69972cc5397e451cb5c1d8005ab83253bd1da87`.
 Only Components, SharingViews and UploadViews differ from round7; 199 app-relative
 inputs, the QA source and all locale bytes are unchanged. Exact current 16 Swift
@@ -68,8 +73,8 @@ All five original PNGs were reviewed. The earlier manual action probe had not
 established visibility; this native touch test closes that specific uncertainty.
 The app is restored to normal English/portrait/Home10 with keyboard off.
 
-The additional runner compiles one archived source with four unchanged inputs
-and13 products. Revision8 SHA256:
+The additional October runner compiled one archived source with four unchanged
+inputs and 13 products. The revision8 SHA256 was
 `0d6af26b623f72b5fa70d6fda76e7552e46312a3f5a60d85eab354879cb60a6c`.
 Its124 added lines introduce only test09 inside the existing class; every prior
 line/method remains unchanged. It overlays the independently qualified b762 app
@@ -83,7 +88,7 @@ The separate seven-original named-action review is
 `31ab9e17b91821c73e8b0e714992bdce540f78c8ab2a6ac8c2c137a509c3fa7e`.
 No full matrix or native audit was replayed and no raw adverse finding is waived.
 
-The current install retained all seven pre-install regular payloads135,123bytes
+The round8 install retained all seven pre-install regular payloads135,123bytes
 and22 common selected nodes; one identical2,172byte OSsnapshot was renamed.
 Full pathname/native-metadata equality is false. The earlier9→7 transition
 occurred before this install: two scene-session files were absent and
@@ -115,7 +120,7 @@ Preserved round6 build receipts/source archive are in
 `4c393ca6712bd850238eefc8612f3996f3ca0d3803fa4379c9a94122fb0fe853`;
 `runtime-handoff.json` is
 `42e3b70ea122f473cbdfb380525987f9c281ba7956841e157667a6e69c835975`.
-The single QA source is `c9-candidate/revision7-bounded-followup/LoveliesFrontendAudit.swift`,
+The archived round6 QA source was `c9-candidate/revision7-bounded-followup/LoveliesFrontendAudit.swift`,
 SHA256 `fd37ced7289a03e2ba99dcd1f69972cc5397e451cb5c1d8005ab83253bd1da87`.
 
 The changes retain Lovelies imagery, branding, existing actions and source-photo
@@ -169,20 +174,20 @@ zero. Maximum31 person selection/restore/Continue→33→Back, normal39 block/pr
 unblock without automatic reselection, and normal18→24→18 unread-to-read were
 observed. No audit category or raw finding is waived.
 
-The historical matrix base Swift QA source is retained at
+The October matrix base Swift QA source was recorded under
 `verification/accessibility-navigation-20261023/ios-isolated-simulator/c9-candidate/revision4/LoveliesFrontendAudit.swift`
 (SHA256 `cef012a6a4a9d373ec6e91e27dfc50c8c8dcf967de437eb9dc4ec64c6e3979da`).
 Its strict target/scroll assertions and audit findings are preserved.
 
-`scripts/build-ios-ui-audit.py` now generates the runner project from tracked
-templates and compiles one archived, SHA256-pinned Swift source. The canonical
-command passed an actual runner-only compile with four unchanged inputs and13
+The October runner builder generated the project from tracked templates and
+compiled one archived, SHA256-pinned Swift source. The recorded command passed
+a runner-only compile with four unchanged inputs and13
 products. Black-box CLI probes reject an existing output directory and a wrong
 source pin without overwriting the preserved marker or creating the refused
 output. Receipts are in
 `/Volumes/PRO-G40/Projects/Lovelies/verification/ios-ui-runner-canonical-20261025/`.
-See the [runner command](../../ios/README.md). This closes the local project-source
-dependency; runtime/device and independent CI qualification remain separate.
+The [maintained runner instructions](../../ios/README.md#reproducible-reference-ui-runner)
+give the current source location and the pin for each suite.
 
 Round5 compile/staging receipts and recoverable source archive are under
 `/Volumes/PRO-G40/Projects/Lovelies/verification/ios-grouped-ui-round5-20261025/`.
@@ -193,7 +198,8 @@ The five-View freeze and round4 runtime/preservation receipts remain in
 The round5 count result is `round5/4dede-count12-reviewed.json`, SHA256
 `9c283a863747c27d4aceb6b667c06da1e0a2091d407df4624cd93914a568ceb2`.
 
-The release preflight still reports six gates: the approved published link host,
-four public policy/support/deletion URLs and a valid distribution signature.
+The October release preflight recorded six open gates covering the approved
+published link host, four public policy/support/deletion URLs and a valid
+distribution signature.
 The uploaded-build maximum14 is a23October observation requiring refresh before
 upload. No store upload, review submission or live replacement is established.

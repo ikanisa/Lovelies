@@ -23,4 +23,5 @@ for LOVELIES_SUITE in NativeProtocolTests NativeReleaseReadinessTests NativeRead
 done
 python3 ios/Tests/test_release_policy_urls.py
 python3 ios/Tests/test_release_origin.py
+python3 ios/Tests/test_ui_audit_runner.py
 echo "Host test executables retained at $LOVELIES_HOST_BUILD. These controlled tests do not establish native device/provider/store acceptance."

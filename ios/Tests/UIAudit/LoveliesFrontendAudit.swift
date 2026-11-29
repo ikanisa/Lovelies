@@ -926,6 +926,7 @@ final class LoveliesFrontendAudit: XCTestCase {
         }
         try attachJSON(results, name: "keyboard-largest-type.json")
     }
+    // MARK: - Bounded follow-up
 
     /// Bounded functional follow-ups on the same installed reference app. Slow
     /// drags expose real row geometry before any center-coordinate interaction.
@@ -1110,6 +1111,7 @@ final class LoveliesFrontendAudit: XCTestCase {
                         "scope": "Bounded maximum31, normal39 and normal18 reference follow-ups; audit issues are retained and not waived"],
                        name: "bounded-followups-complete.json")
     }
+    // MARK: - Filtered search
 
     /// One real maximum-type filtered Masonry consumer, with physical viewport proof.
     /// No native audit replay, forced missing catalog, provider or send action.

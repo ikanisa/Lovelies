@@ -19,8 +19,9 @@ Current replacement work is recorded in [the iOS release checkpoint](../docs/ios
 
 ## Reproducible reference UI runner
 
-From the repository root, compile the frozen one-file UI runner into a new
-output directory whose parent already exists:
+The reference gallery audit lives in [LoveliesFrontendAudit.swift](Tests/UIAudit/LoveliesFrontendAudit.swift).
+The default runner compiles the original seven baseline cases. Run this command
+from the repository root with a new output directory whose parent exists.
 
 ```sh
 python3 scripts/build-ios-ui-audit.py \
@@ -28,21 +29,22 @@ python3 scripts/build-ios-ui-audit.py \
   --source-sha256 cef012a6a4a9d373ec6e91e27dfc50c8c8dcf967de437eb9dc4ec64c6e3979da
 ```
 
-The default source is the tracked revision4 `LoveliesFrontendAudit.swift` under
-`verification/accessibility-navigation-20261023/ios-isolated-simulator/c9-candidate/`.
-A later reviewed source requires explicit `--source` and its exact SHA256. The
-command archives that file, generates a Simulator-only test project from the
-repository templates and compiles exactly that one archived Swift file. It uses
-the selected `--developer-dir` per process, preserving global Xcode selection.
-Existing output directories are refused. Source hashes, actual compiler inputs,
-products, the `.xctestrun` and retained raw diagnostics are in `result.json` and
-the output directory. No team or device provisioning profile is needed for this
-unsigned runner build.
+For a focused run, add `--suite` and replace the source pin with the matching
+value. Each focused runner selects one XCTest case.
 
-This command builds only the runner. Runtime execution and installation require
-the separately qualified app, named test device and preservation procedure.
-Current app/runtime findings are in the
-[source-bound UI checkpoint](../docs/release/ios-reference-ui-20261025.md).
+| Suite | XCTest scope | SHA256 of the Swift compiler input |
+|---|---|---|
+| `baseline` (default) | Reference lifecycle, normal and largest-type matrices, keyboard, switches, settings continuity and Kinyarwanda semantics | `cef012a6a4a9d373ec6e91e27dfc50c8c8dcf967de437eb9dc4ec64c6e3979da` |
+| `bounded-followup` | Recipient selection, blocking and read notifications in test08 | `fd37ced7289a03e2ba99dcd1f69972cc5397e451cb5c1d8005ab83253bd1da87` |
+| `filtered-search` | Maximum-text filtered-photo visibility, coordinate tap and return in test09 | `0d6af26b623f72b5fa70d6fda76e7552e46312a3f5a60d85eab354879cb60a6c` |
+
+The builder stages the selected sections of the maintained source, verifies
+the exact compiler-input hash and compiles one Swift file with the tracked
+Simulator project templates. An explicit `--source` with its own hash can
+reproduce a historical input. The output contains the build logs, product hashes,
+compiler file list and generated `.xctestrun`. The app target builds separately.
+The October runtime evidence identifies the app, runner and cases exercised.
+[Historical UI checkpoint](../docs/release/ios-reference-ui-20261025.md)
 
 All 48 supplied reference screens are implemented as native SwiftUI views. Images are individual cropped photo, recipient, logo and illustration assets; no entire screenshot is used as an interactive background. The user's screenshot-specific layouts, black canvas, pink controls, masonry galleries and Lovelies identity drive these views.
 
