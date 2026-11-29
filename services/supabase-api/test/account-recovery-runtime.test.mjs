@@ -129,6 +129,9 @@ const APPLICATION_TABLES = new Set([
   'account_preferences', 'accounts', 'asset_retention', 'assets', 'audit_events',
   'auth_capture_proofs', 'auth_challenges', 'auth_devices', 'blocks', 'candidates',
   'cleanup_intents', 'consents', 'download_records', 'download_tickets',
+  // Schema v15 download evidence has its own issuance/retirement authority.
+  // Both tables still participate in this exhaustive recovery-secret scan.
+  'download_v2_operations', 'download_v2_tickets',
   'face_enrollment_intents', 'face_profiles', 'face_recovery_intents', 'face_recovery_keys',
   'financial_records', 'match_origins', 'media_grants', 'media_tickets', 'media_write_intents',
   'moderation_holds', 'notification_deliveries', 'notification_jobs', 'notification_settings',
