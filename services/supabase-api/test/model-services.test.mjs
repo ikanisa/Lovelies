@@ -454,10 +454,21 @@ test('public API readiness reports a sanitized live-probe boolean and health rem
     FACE_AUTH_POLICY_VERSION:'registered-face-opencv-v1',PHOTO_MODEL_VERSION:INFERENCE_MODEL_ID,PUBLIC_API_BASE_URL:'https://api.example'};
   // Bounded unfenced readiness unit port; this supplies no restore-admission
   // authority and does not replace the PostgreSQL invocation/runtime checks.
-  const handler=createHandler(createApp({one:async()=>({version:currentSchemaVersion}),invocation:async callback=>callback()},env));
+  let canonical=true;
+  const handler=createHandler(createApp({one:async sql=>{
+    assert.match(sql,/retention_schedule_commit_guards/);
+    assert.match(sql,/restore_transaction_facts/);
+    return {version:currentSchemaVersion,canonical};
+  },invocation:async callback=>callback()},env));
   const live=await handler(new Request('https://api.example/ready'));assert.equal(live.status,200);
   const value=await live.json();assert.equal(value.inference_ready,true);assert.equal(value.hosted_provider_acceptance,false);
   for(const key of [...bindingNames,'model_hashes','processing_fingerprint','capabilities'])assert(!Object.hasOwn(value,key));
+  canonical=false;
+  const beforeProbeCount=h.observed.length;
+  const incompatible=await handler(new Request('https://api.example/ready'));
+  assert.equal(incompatible.status,503);assert.equal((await incompatible.json()).database_ready,false);
+  assert.equal(h.observed.length,beforeProbeCount,'an incompatible schema must not probe inference');
+  canonical=true;
   env.MODEL_SERVICE_READINESS=async()=>false;assert.equal((await handler(new Request('https://api.example/ready'))).status,503);
   env.MODEL_SERVICE_READINESS=async()=>{throw new Error('synthetic-private-failure');};assert.equal((await handler(new Request('https://api.example/ready'))).status,503);
   delete env.MODEL_SERVICE_READINESS;assert.equal((await handler(new Request('https://api.example/ready'))).status,503);
