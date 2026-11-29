@@ -28,7 +28,7 @@ The pilot uses the canonical schema through v15 plus the hosted-face extension. 
 
 On 29 November 2026 the hosted API enrolled a synthetic mannequin using one signed still. A fresh software client used a new guest session, a new device key and a second still to recover the original account, saved profile name, roles and entitlements. Its new session refreshed. Signed withdrawal then blocked both the issued session and a subsequent face sign-in. Provider readback showed zero active Lovelies face links, zero pending removals and empty Cloudflare authentication and matching galleries. A separate matching enrollment passed both verification against a named reference and search across the Lovelies collection. [Hosted acceptance record](release/openface-hosted-acceptance.json)
 
-The staging journal Worker calls the authenticated withdrawal reconciliation route every 15 minutes. A direct authenticated call returned HTTP 200, and Cloudflare reported the deployed schedule. [Scheduled handler](../services/restore-journal/src/openface-staging-worker.mjs)
+The staging journal Worker calls the authenticated withdrawal reconciliation route every 15 minutes. The corrected Worker uses manual redirects and requires an explicit HTTP 200 acknowledgement. Cloudflare recorded a successful automatic run after the first scheduled call exposed an unsupported redirect mode. [Scheduled handler](../services/restore-journal/src/openface-staging-worker.mjs)
 
 ## Remaining production work
 

@@ -1,6 +1,6 @@
 {
   "schema": "lovelies-hosted-openface-acceptance/1",
-  "observed_at_utc": "2026-11-29T09:10:26+00:00",
+  "observed_at_utc": "2026-11-29T09:37:44+00:00",
   "scope": "Hosted Lovelies staging signup, returning sign-in, session authority, withdrawal and separately consented engine matching",
   "supabase": {
     "project": "ltqfplqevxztlswlzexn",
@@ -24,7 +24,7 @@
       "step": "readback",
       "version": 15,
       "valid_binding": 1,
-      "pilot_accounts": 12,
+      "pilot_accounts": 15,
       "active_links": 0,
       "pending_removals": 0
     },
@@ -53,12 +53,21 @@
     },
     "maximum_registrations_per_purpose_in_staging": 100,
     "staging_journal_worker": "lovelies-openface-stage-journal",
-    "journal_version": "daefdedb-be46-4330-8ce9-f48ee7afcec5",
+    "journal_version": "f7010e0d-3d64-4ea8-8a6b-2d145cc082d2",
     "journal_traffic_percent": 100,
     "withdrawal_reconciliation_cron_utc": "7,22,37,52 * * * *",
     "authenticated_maintenance_http_status": 200,
     "maintenance_response": {
       "reconciled": true
+    },
+    "automatic_withdrawal_reconciliation": {
+      "source": "Cloudflare Workers live tail",
+      "cron": "7,22,37,52 * * * *",
+      "scheduled_time": 1795945054000,
+      "event_timestamp": 1795945054864,
+      "outcome": "ok",
+      "script_version": "f7010e0d-3d64-4ea8-8a6b-2d145cc082d2",
+      "exceptions": 0
     }
   },
   "fixtures": {
@@ -129,7 +138,51 @@
       "skipped": 0
     },
     "standard_backend_build": "passed",
-    "dedicated_staging_entrypoint_deno_check": "passed"
+    "dedicated_staging_entrypoint_deno_check": "passed",
+    "backend_default": {
+      "tests": 1801,
+      "pass": 1768,
+      "fail": 0,
+      "skipped": 33
+    },
+    "hosted_authentication_on_native_postgresql_17_12": {
+      "tests": 20,
+      "pass": 20,
+      "fail": 0,
+      "skipped": 0
+    },
+    "additional_native_database_cases": {
+      "tests": 28,
+      "pass": 28,
+      "fail": 0,
+      "skipped": 0
+    },
+    "existing_account_and_photo_inference_journey": {
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "skipped": 0
+    },
+    "staging_maintenance_worker": {
+      "tests": 2,
+      "pass": 2,
+      "fail": 0,
+      "skipped": 0
+    },
+    "restore_journal_suite": {
+      "tests": 362,
+      "pass": 361,
+      "fail": 0,
+      "skipped": 1
+    },
+    "additional_native_journal_case": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "skipped": 0
+    },
+    "remaining_default_cases": "Four Swift and Android device transport checks deferred. All conditionally skipped backend and journal server cases passed separately.",
+    "existing_account_and_photo_inference_journey_scope": "Loopback API, native PostgreSQL, authenticated real inference and in-memory object storage using existing app engineering fixtures."
   },
   "qualified_files_sha256": {
     "services/supabase-api/src/hosted-openface-client.ts": "00ba61dc96aab87c96c4d9a29fae2ffe2ffddc7800d1b7b1a6f44180101585c8",
@@ -138,8 +191,9 @@
     "supabase/functions/lovelies-api/index.ts": "620eb5b550edb3e832ffb0b624a4c91f545c7046755cc27f44d219d281d1dbd5",
     "supabase/functions/lovelies-openface-staging/index.ts": "265fd8bbb75836eab204b017341b6b2555856d872e59f8a77a5ca9da036e9592",
     "supabase/operations/20261129120000_lovelies_hosted_openface.sql": "dd89947710de2d6e4214966ded871d4be2212c7b59d79f4ff7bf5ea4a7ed12ff",
-    "services/restore-journal/src/openface-staging-worker.mjs": "613941a57691d0732831d927db2701f3bec1a194ec77b5a433de79d0c8a09175",
-    "services/supabase-api/test/hosted-openface-journey.mjs": "a443f6c8d3880ad6fe579c9ed4d4b02fb4a5ad0fa015b5ad61f27b85e3504287"
+    "services/restore-journal/src/openface-staging-worker.mjs": "14014dc8130582ec0391795c222791ba297bd68e73766fb2697533f468c821d0",
+    "services/supabase-api/test/hosted-openface-journey.mjs": "a443f6c8d3880ad6fe579c9ed4d4b02fb4a5ad0fa015b5ad61f27b85e3504287",
+    "services/restore-journal/test/openface-staging-maintenance.test.mjs": "8cc44d508f9539826398c8c54d707383dc151599d31b38f1f0a0acbfbc5ec1b6"
   },
   "pending": [
     "Approval and provisioning of the production OpenFace tenant and purpose configuration",
@@ -147,5 +201,10 @@
     "Production lovelies-api deployment, scheduled withdrawal reconciliation and operational acceptance",
     "Physical-device capture, native application integration and store releases"
   ],
-  "matching_scope": "Engine 1:1 and 1:N with separate matching enrollment. The Lovelies photo-sharing and discovery workflow retains its separate consent and permissions."
+  "matching_scope": "Engine 1:1 and 1:N with separate matching enrollment. The Lovelies photo-sharing and discovery workflow retains its separate consent and permissions.",
+  "scheduled_cleanup_correction": {
+    "observed": "Cloudflare recorded one scheduled exception at 09:22 UTC. Workers rejected the redirect mode before sending the request.",
+    "change": "Use manual redirects and accept only a first-response HTTP 200 with an explicit reconciliation acknowledgement.",
+    "observed_on_cloudflare": "Protected invocation succeeded on Workers and the automatic cron event completed without exceptions on the corrected deployment. The temporary operator probe was removed."
+  }
 }
