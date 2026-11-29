@@ -1,0 +1,405 @@
+{
+  "recorded_at_utc": "2026-11-29T13:05:20.544839+00:00",
+  "production": {
+    "worker": "lovelies-primary-journal",
+    "https_origin": "https://lovelies-primary-journal.ikanisa.workers.dev",
+    "account_id": "2209b915a85b1c11cee79b7806c6e73b",
+    "deployment": "f96b5003-30d1-408e-91aa-268b2fd6a7d9",
+    "deployment_utc": "2026-11-29T12:58:04.207373Z",
+    "version": "6dcb3191-d84e-45d0-bfe6-7bd20703e5f8",
+    "traffic_percent": 100,
+    "preview_urls_enabled": false,
+    "fixed_project_id": "ltqfplqevxztlswlzexn",
+    "binding": "PRIMARY_JOURNAL",
+    "class": "PrimaryRestoreJournal",
+    "durable_object_namespace": "b567c5db7f0b40a587b14781df8722bd",
+    "durable_object_name": "lovelies-primary-journal-v1:ltqfplqevxztlswlzexn",
+    "jurisdiction": "eu",
+    "sqlite": true,
+    "observed_stored_object_id": "a3de95ff057d15c26808e4e21029f57dec52ca4b4b82c92e8abcd61f0bc713ac",
+    "observed_stored_objects": 1,
+    "compatibility_date": "2026-07-21",
+    "module": "primary-worker.js",
+    "downloaded_bytes": 263116,
+    "downloaded_sha256": "d5f4807e56102dd5c622b3e2aee14551544d693a23caf1c201de39346d324056",
+    "wrangler_dry_build_sha256": "d5f4807e56102dd5c622b3e2aee14551544d693a23caf1c201de39346d324056",
+    "direct_source_sha256": {
+      "services/restore-journal/src/journal.mjs": "216e8268505c7c1fe12ff3cf54acf8a81cedee73e656d01a781b3df1b502a351",
+      "services/restore-journal/src/download-descriptor.mjs": "80d2cb21bb13625b241fb331584258a3723837441b5eef6cf57dda902f171183",
+      "services/restore-journal/src/effects.mjs": "eb7e99a4ab48e446b3509d20f446877ad3718ff22787ff6a3e23ab90f82eee8d",
+      "services/restore-journal/src/manifests.mjs": "6e6049f1f59176a663a15791d89ae6e33f363ca4601c40e68520939d96ee935f",
+      "services/restore-journal/src/recovery.mjs": "9f2c017d1696ef5363f034b23a62f354cc58088786f2adfc732568ca6e9e6e0e",
+      "services/restore-journal/src/reconciliation.mjs": "77ee2de6dde80569182ae605cedfea8b38194714f3db20177177b814fa66dea4",
+      "services/restore-journal/src/operations.mjs": "37e665ca638f25c3f1fe1265d8fd61f6673c631d80bce1386dc3e5739b5f5639",
+      "services/restore-journal/src/inventory-descriptors-v2.mjs": "de2bf7c853ff65e2ec32cb68e0141dc95a9ec7eead0bbb2127c3a3274781f185",
+      "services/restore-journal/src/inventory-values.mjs": "a4fcfb0f10ba15ad180f4c78df30caf602e0df4411a1f7f578c470fddda9ce35",
+      "services/restore-journal/src/inventory.mjs": "35e88d0de08868717764218a1002b23931e2f3513cf6cb9fef4cfb6315184d1e",
+      "services/restore-journal/src/primary-worker.mjs": "b1835780c0082db7663542b8b793c2bafcbddd771576f5a48ee141beb4c69372"
+    },
+    "wrangler_config_sha256": "7ce22b730d01863e460436dfdc126124125384d4a1107f90734b8d09abc9bf29"
+  },
+  "custody": {
+    "separate_cloudflare_secret_names": [
+      "CUSTODY_HEALTH_TOKEN",
+      "RESTORE_JOURNAL_BOOTSTRAP_TOKEN",
+      "RESTORE_JOURNAL_OBSERVER_TOKEN",
+      "RESTORE_JOURNAL_TOKEN"
+    ],
+    "credentials_independently_generated": 4,
+    "operator_directory_mode": "0700",
+    "private_export_modes": "0600",
+    "credential_fingerprints_retained_in_private_custody": true,
+    "runtime_export_names": [
+      "RESTORE_JOURNAL_URL",
+      "RESTORE_JOURNAL_TOKEN"
+    ]
+  },
+  "independent_production_genesis": {
+    "preflight": {
+      "origin": "https://lovelies-primary-journal.ikanisa.workers.dev",
+      "protocol": "lovelies-restriction-journal-v1",
+      "project_id": "ltqfplqevxztlswlzexn",
+      "checked_at": "2026-11-29T12:58:26.919Z",
+      "custody_health": "authenticated",
+      "runtime_denied_health": true,
+      "head": {
+        "sequence": 0,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "control_state": "uninitialized"
+    },
+    "original": {
+      "origin": "https://lovelies-primary-journal.ikanisa.workers.dev",
+      "protocol": "lovelies-restriction-journal-v1",
+      "project_id": "ltqfplqevxztlswlzexn",
+      "checked_at": "2026-11-29T12:58:36.372Z",
+      "custody_health": "authenticated",
+      "runtime_denied_health": true,
+      "head": {
+        "sequence": 0,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "control_state": "serving",
+      "marker": {
+        "database_id": "89a72ad7-9297-4054-aea2-36d4062c1238",
+        "incarnation_id": "cc0560db-915d-40b3-b8d3-6b482c73c4ba",
+        "checkpoint": {
+          "revision": 0,
+          "hash": "50eb3b7c63b23544abe356662bfaafa49fb020c34819ea8a6514cc124a6a5690"
+        },
+        "cursor": {
+          "sequence": 0,
+          "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      },
+      "binding_hash": "0c6251492dc4d82012b02bb6164134fd183057efce0bf164b803a2b75e5ffab6",
+      "binding_created_at": "2026-11-29T12:58:36.880Z",
+      "database_id": "89a72ad7-9297-4054-aea2-36d4062c1238",
+      "bootstrap_id": "1e3c4d29-f2c2-40ea-9eb0-23d7e8b03bcd",
+      "admission_readback": true,
+      "primary_database_changed": false
+    },
+    "repeat_http_readback_at": "2026-11-29T12:58:50.246Z",
+    "repeat_same_binding_and_marker": true,
+    "live_v15_admission_confirmed": true
+  },
+  "isolated_namespaces": {
+    "historical": "1b1d30fa71074b76b279ac9caffabc2b",
+    "staging": "50d5f43adcf64c07bd753ef841c00826",
+    "historical_after": {
+      "observed_at": "2026-11-29T13:03:34.867019+00:00",
+      "origin": "https://lovelies-restore-journal.ikanisa.workers.dev",
+      "read_only": true,
+      "checks": {
+        "/v1/head": {
+          "status": 200,
+          "head": {
+            "sequence": 0,
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        },
+        "/v1/control": {
+          "status": 409,
+          "error": "control_uninitialized"
+        }
+      }
+    }
+  },
+  "nonmutating_production_http_checks": {
+    "checked_at": "2026-11-29T13:00:22.437019+00:00",
+    "https_origin": "https://lovelies-primary-journal.ikanisa.workers.dev",
+    "tenant": "ltqfplqevxztlswlzexn",
+    "successful_state_mutations": 0,
+    "checks": [
+      {
+        "role": "anonymous",
+        "method": "GET",
+        "path": "/v1/head",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "admin",
+        "method": "GET",
+        "path": "/v1/head",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "observer",
+        "method": "GET",
+        "path": "/v1/head",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "health",
+        "method": "GET",
+        "path": "/v1/head",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "anonymous",
+        "method": "GET",
+        "path": "/healthz",
+        "v15": false,
+        "status": 401,
+        "error": "health_authentication_required"
+      },
+      {
+        "role": "runtime",
+        "method": "GET",
+        "path": "/healthz",
+        "v15": false,
+        "status": 401,
+        "error": "health_authentication_required"
+      },
+      {
+        "role": "admin",
+        "method": "GET",
+        "path": "/healthz",
+        "v15": false,
+        "status": 401,
+        "error": "health_authentication_required"
+      },
+      {
+        "role": "observer",
+        "method": "GET",
+        "path": "/healthz",
+        "v15": false,
+        "status": 401,
+        "error": "health_authentication_required"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/control/bootstrap",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "health",
+        "method": "POST",
+        "path": "/v1/control/bootstrap",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "observer",
+        "method": "POST",
+        "path": "/v1/control/bootstrap",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v3/inventory/late-observations",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "admin",
+        "method": "POST",
+        "path": "/v3/inventory/late-observations",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "health",
+        "method": "POST",
+        "path": "/v3/inventory/late-observations",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "observer",
+        "method": "POST",
+        "path": "/v3/inventory/late-observations",
+        "v15": false,
+        "status": 400,
+        "error": "inventory_late_observation_invalid"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/recovery/begin",
+        "v15": false,
+        "status": 401,
+        "error": "journal_authentication_required"
+      },
+      {
+        "role": "health",
+        "method": "GET",
+        "path": "/healthz",
+        "v15": false,
+        "status": 200
+      },
+      {
+        "role": "runtime",
+        "method": "GET",
+        "path": "/v1/head",
+        "v15": false,
+        "status": 200
+      },
+      {
+        "role": "runtime",
+        "method": "GET",
+        "path": "/v1/control",
+        "v15": false,
+        "status": 200
+      },
+      {
+        "role": "runtime",
+        "method": "GET",
+        "path": "/v1/operations/dc85d58d-1200-44a4-a0c0-6d6e54774fc2",
+        "v15": false,
+        "status": 404,
+        "error": "operation_not_found"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/admission",
+        "v15": false,
+        "status": 409,
+        "error": "writer_protocol_unsupported"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/admission",
+        "v15": true,
+        "status": 400,
+        "error": "admission_invalid"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/operations/prepare",
+        "v15": false,
+        "status": 409,
+        "error": "writer_protocol_unsupported"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/operations/prepare",
+        "v15": true,
+        "status": 400,
+        "error": "operation_invalid"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/download-operations/prepare",
+        "v15": false,
+        "status": 409,
+        "error": "writer_protocol_unsupported"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/download-operations/prepare",
+        "v15": true,
+        "status": 400,
+        "error": "operation_invalid"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/operations/dc85d58d-1200-44a4-a0c0-6d6e54774fc2/acknowledge",
+        "v15": false,
+        "status": 409,
+        "error": "writer_protocol_unsupported"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/operations/dc85d58d-1200-44a4-a0c0-6d6e54774fc2/acknowledge",
+        "v15": true,
+        "status": 400,
+        "error": "acknowledgement_invalid"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/download-operations/dc85d58d-1200-44a4-a0c0-6d6e54774fc2/settle",
+        "v15": false,
+        "status": 409,
+        "error": "writer_protocol_unsupported"
+      },
+      {
+        "role": "runtime",
+        "method": "POST",
+        "path": "/v1/download-operations/dc85d58d-1200-44a4-a0c0-6d6e54774fc2/settle",
+        "v15": true,
+        "status": 400,
+        "error": "acknowledgement_invalid"
+      }
+    ]
+  },
+  "subsequent_authorized_primary_activity": {
+    "checked_at": "2026-11-29T13:04:51.268120+00:00",
+    "route": "GET /v1/control",
+    "status": 200,
+    "protocol": "lovelies-restriction-journal-v1",
+    "project_id": "ltqfplqevxztlswlzexn",
+    "state": "serving",
+    "marker": {
+      "database_id": "89a72ad7-9297-4054-aea2-36d4062c1238",
+      "incarnation_id": "cc0560db-915d-40b3-b8d3-6b482c73c4ba",
+      "checkpoint": {
+        "revision": 33,
+        "hash": "c1e44655ada6cab513e883400767e45da05fc01a661cdaf4433894930800938f"
+      },
+      "cursor": {
+        "hash": "2eb6e11f306a8d029025afd57b9b5ce1d5658d32c975f938f711bfa5478bee47",
+        "sequence": 3
+      }
+    },
+    "pending": false,
+    "in_recovery": false
+  },
+  "local_qualification": {
+    "journal_suite_total": 365,
+    "passed_without_native_pg": 363,
+    "native_only_skipped_in_that_run": 2,
+    "native_followup_passed": 3,
+    "native_followup_included_both_skipped_cases": true,
+    "native_followup_skipped": 0,
+    "real_workerd_sqlite": "bootstrap, idempotency, credential scopes, accepted write and acknowledgement, typed download settlement, restart and reread",
+    "production_database_writes_by_journal_operator": 0
+  }
+}

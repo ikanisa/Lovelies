@@ -13,16 +13,19 @@ reacquires the shared lock and rereads PostgreSQL before acknowledging a cached
 successor. It can recover an exact committed marker after a lost reply without
 rerunning a callback.
 
-The selected deployment is `src/server.mjs`, using the independent, locally
-hosted Supabase PostgreSQL database in `deploy/local-supabase/compose.custody.yml`.
-`src/postgres-storage.mjs` supplies one PostgreSQL transaction and a fixed
-namespace advisory lock for each state-machine transition. Immutable facts are
-also protected by database triggers. Separate runtime roles, credentials,
-external volumes and a separate Compose project keep custody outside the
-application restore lifecycle. `src/private-server.mjs` terminates trusted
-private TLS and protects health and metrics with a separate observer credential.
-The service has no published host port. The legacy Worker/SQLite adapter remains
-only as a protocol compatibility fixture; no Cloudflare authority is selected.
+The Lovelies production API uses `lovelies-primary-journal` on Cloudflare. The
+Worker selects one EU-jurisdiction, SQLite-backed Durable Object for the fixed
+Lovelies project. It uses the shared journal, operation and inventory state
+machines. Each transition uses a Durable Object storage transaction. The storage
+port protects immutable facts against replacement and has no delete method.
+The authenticated status endpoint reads SQLite and returns two health fields.
+The operator guide includes the production genesis, deployment and primary
+handoff procedure. [Primary journal commissioning](operator/README.md)
+
+The historical `lovelies-restore-journal` Worker and the OpenFace staging Worker
+have their own namespaces. The self-hosted PostgreSQL implementation remains in
+`src/server.mjs`, `src/postgres-storage.mjs` and `src/private-server.mjs` with its
+independent namespace locks, database triggers and protected TLS service.
 
 The Complete implementation includes restriction producers, immutable manifest
 chunks, effects fencing, replay, object inventory/cleanup and computed recovery
@@ -33,10 +36,10 @@ large manifests and continuation work. An actual coordinated host restore drill
 is still required; source or PGlite tests are not proof of production recovery.
 
 The project is fixed to `ltqfplqevxztlswlzexn` as a logical protocol tenant.
-Supply the server-only `RESTORE_JOURNAL_TOKEN`; initial deployment additionally
-requires the distinct `RESTORE_JOURNAL_BOOTSTRAP_TOKEN`. The API receives only
-the runtime token. The local service authenticates before body reads and storage
-access. It never creates an initial serving marker as a request fallback.
+The production Worker requires distinct application, administrative, inventory
+observer and health credentials. The application receives only the runtime
+credential. Both the Worker and the Durable Object authenticate before reading
+request bodies. The initial serving marker requires an explicit operator bootstrap.
 
 ## Restriction facts
 
