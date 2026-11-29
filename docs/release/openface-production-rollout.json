@@ -1,0 +1,195 @@
+{
+  "schema": "lovelies-production-hosted-face-rollout/1",
+  "verified_at_utc": "2026-11-29T13:10:15.494856+00:00",
+  "environment": "production",
+  "supabase": {
+    "project": "ltqfplqevxztlswlzexn",
+    "database": "postgres",
+    "postgres_version": "17.11",
+    "region": "eu-west-1",
+    "provider_backup_utc": "2026-11-29T00:18:15.497Z",
+    "preimage": {
+      "sha256": "4541ae122097a072a475334af0eea8697b4e81c55a91f657d829c624be3cb693",
+      "private_tables": 69,
+      "accounts": 0,
+      "profiles": 0,
+      "schema_version": 13,
+      "migration_entries": 7
+    },
+    "same_primary_rollback_rehearsal_utc": "2026-11-29T12:41:08.194572+00:00",
+    "atomic_upgrade_utc": "2026-11-29T12:41:27.993212+00:00",
+    "source_sha256": {
+      "20261029190000_retention_schedule_saga.sql": "5da8d3c10e42b8847dd996d8d6aebe685f8844211f1b22a5f0fc2be7e1fdcf98",
+      "20261029210000_download_issuance_v15.sql": "b98b23fc94c91bba6cdd792c4c91d4c5a10290a936f282ce0ec2d5e82d777511",
+      "20261129120000_lovelies_hosted_openface.sql": "dd89947710de2d6e4214966ded871d4be2212c7b59d79f4ff7bf5ea4a7ed12ff"
+    },
+    "schema_version": 15,
+    "migration_entries": 9,
+    "private_tables": 76,
+    "tables_with_forced_rls": 76,
+    "hosted_face_triggers": 4,
+    "hosted_face_extension_is_separate_from_core_migration_history": true
+  },
+  "app": {
+    "base_url": "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-api",
+    "function_id": "6558e2d8-fbdc-4118-8c71-b053346cf694",
+    "version": 4,
+    "status": "ACTIVE",
+    "provider_bundle_ezbr_sha256": "1dd51d9937d6c262c8fa0d4e6bbcb35b263bfc1036c729c8dc3961fe8598270f",
+    "live_checks": {
+      "/health": {
+        "http": 200,
+        "service": "lovelies-supabase-api",
+        "database_ready": true,
+        "status": "ok",
+        "schema_version": 15,
+        "liveness_required": false,
+        "missing": []
+      },
+      "/ready": {
+        "http": 200,
+        "service": "lovelies-supabase-api",
+        "database_ready": true,
+        "status": "ok",
+        "schema_version": 15,
+        "liveness_required": false,
+        "inference_ready": true,
+        "missing": []
+      },
+      "/auth/face/hosted/policy": {
+        "http": 200,
+        "liveness_required": false,
+        "policy_version": "registered-face-opencv-v1",
+        "required_captures": 1
+      }
+    },
+    "deployed_entrypoint_sha256": "40dd850f6698c29baafc4c2a0c8fbcf577348c492a061ce479c80e774c94527a"
+  },
+  "openface": {
+    "origin": "https://openface-engine-production.ikanisa.workers.dev",
+    "environment": "production",
+    "tenant": "lovelies",
+    "purpose": "authentication",
+    "release": "sha256:e370683d9649673cf7c05592a2f23821189a532ecf35ce50dbc675492497afc0",
+    "model_fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+    "configured_authentication_profile_limit": 2000,
+    "release_authorization": "until revoked or its pinned release, model, policy or deployment trust key changes",
+    "production_peak_load_test_at_2000": false,
+    "release_no_planned_expiry_value": 253402300799,
+    "model": "opencv-yunet-sface-2021dec-v1",
+    "signed_release_envelope_sha256": "939d0ef0b65bdbfe8ebdd77c08e6519daa248b5464b1565c4e0649b507dbc21b",
+    "active_tenant_revision": 3,
+    "cloudflare_worker_version": {
+      "version_id": "e4aacf89-5c42-41b2-be83-e7e9af470c2f",
+      "percentage": 100
+    },
+    "active_provider_receipt_sha256": "630282bae0f11de87d562430e7463d973c275efb2e94fbed12c6053f5a1b1b9f"
+  },
+  "independent_journal": {
+    "origin": "https://lovelies-primary-journal.ikanisa.workers.dev",
+    "storage": "separate Cloudflare SQLite-backed Durable Object",
+    "created_on_existing_cloudflare_account": true,
+    "primary_genesis_committed": true,
+    "live_admission": "serving",
+    "genesis_binding_sha256": "0c6251492dc4d82012b02bb6164134fd183057efce0bf164b803a2b75e5ffab6"
+  },
+  "initial_rollout_failure": {
+    "app_http": 503,
+    "app_error": "restore_reconciliation_required",
+    "engine_http": 503,
+    "engine_error": "feature_unapproved",
+    "production_profiles_before_qualification": 0,
+    "resolved_by": "binding the independently verified production journal and signing the tenant release with the deployment operator key"
+  },
+  "fixtures": {
+    "mannequin.jpg": "ad650b10b168f75a2f99fdf300ac034ba6f4f8c64b31ba06c56af308e9ea2e8c",
+    "mannequin-returning.jpg": "08ba23e54e17c01282fda0c43319dd225949b2451a16709ce5a34d9f8ebc9a07"
+  },
+  "first_live_run": {
+    "initial_policy_profile_limit": 100,
+    "passed_utc": "2026-11-29T13:02:38.875782+00:00",
+    "account_profile_revision_restored": true,
+    "session_refreshed": true,
+    "scheduled_withdrawal_confirmed": true
+  },
+  "production_account_journey": {
+    "cloudflare_transport": "hosted_server",
+    "engine_withdrawal": "confirmed_by_exact_enrollment_row_and_empty_authentication_gallery",
+    "enrollment_challenge_sha256": "f9a981df91011593c8173ccfaa8322cc055e920a8f9a8e2615a1fd0fa912c843",
+    "input": "two_hash_pinned_mannequin_captures",
+    "new_device_and_session": true,
+    "old_guest_revoked": true,
+    "original_account_profile_and_revision": true,
+    "postgres": "hosted",
+    "returning": "new_guest_new_key_one_signed_capture",
+    "returning_session_refreshed": true,
+    "same_roles_and_entitlements": true,
+    "saved_profile_name_restored": true,
+    "signed_owner_withdrawal": true,
+    "signup": "one_signed_capture",
+    "status": "passed",
+    "supabase_api": "production_edge",
+    "withdrawn_return_denied": true,
+    "withdrawn_session_rejected": true
+  },
+  "journey_completed_at_utc": "2026-11-29T13:09:11.665024+00:00",
+  "operator_receipt_sha256": "3b7a19ac31fa0b96cadcfd058788c41628b789523cbc16810b0d2578519f0ff0",
+  "withdrawal": {
+    "verified_at_utc": "2026-11-29T13:09:47.677855+00:00",
+    "same_enrollment_challenge": true,
+    "committed_row": {
+      "account_unlinked": true,
+      "consent_unlinked": true,
+      "engine_acknowledged": true,
+      "face_record_erased": true,
+      "profile_unlinked": true,
+      "status": "retired"
+    },
+    "lovelies_bindings": {
+      "active": 0,
+      "pending": 0,
+      "encrypted_envelopes": 0
+    },
+    "cloudflare_auth_gallery_count": 0,
+    "cloudflare_matching_gallery_count": 0,
+    "app_profile_metadata_after_both_tests": [
+      {
+        "status": "revoked",
+        "auth_enabled": 0,
+        "count": 2
+      }
+    ],
+    "retained_login_attempt_records": "Lovelies keeps revoked profile metadata and withdrawal acknowledgements. Both test enrollments have no stored face record and the Cloudflare authentication gallery is empty."
+  },
+  "face_withdrawal_scheduler": {
+    "worker": "lovelies-hosted-face-reconciliation",
+    "endpoint": "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-api/_internal/hosted-face/maintain",
+    "live_versions": [
+      {
+        "id": "a9707270-a490-41da-8889-ba5b4204c6ab",
+        "percentage": 100
+      }
+    ],
+    "schedule_utc": [
+      "5,20,35,50 * * * *"
+    ],
+    "binding_names": [
+      "LOVELIES_FACE_RECONCILE_TOKEN"
+    ],
+    "observed_runs": [
+      {
+        "cron": "5,20,35,50 * * * *",
+        "exception_count": 0,
+        "observed_time": 1795957532627,
+        "outcome": "ok",
+        "scheduled_time": 1795957531000,
+        "worker_version": "a9707270-a490-41da-8889-ba5b4204c6ab"
+      }
+    ],
+    "authenticated_normal_function_response": {
+      "http": 200,
+      "reconciled": true
+    }
+  },
+  "clients": "two independent software clients; native camera and mobile app work deferred by owner"
+}
