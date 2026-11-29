@@ -156,11 +156,13 @@ export async function maintainHostedFaces(ctx: AppContext): Promise<void> {
       ORDER BY retired_at,challenge_id LIMIT ?)`, tenant, tenant, now-retiredRetentionMs, batchSize);
     await ctx.db.run(`DELETE FROM hosted_face_login_attempts WHERE id IN (SELECT id FROM hosted_face_login_attempts
       WHERE tenant=? AND expires_at<=? ORDER BY expires_at,id LIMIT ?)`, tenant, now, batchSize);
-    return ctx.db.all<{challenge_id: string; subject: string | null; withdraw_attempt: string}>(`UPDATE hosted_face_enrollments
-      SET retry_at=? WHERE tenant=? AND status='retiring' AND retry_at<=? AND challenge_id IN (
-        SELECT challenge_id FROM hosted_face_enrollments WHERE tenant=? AND status='retiring' AND retry_at<=?
-        ORDER BY retry_at,challenge_id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING challenge_id,subject,withdraw_attempt`,
-    now+leaseMs, tenant, now, tenant, now, batchSize);
+    // Materialize a single locked batch. A rescan of the changing due index inside
+    // UPDATE could otherwise advance the selection beyond the requested limit.
+    return ctx.db.all<{challenge_id: string; subject: string | null; withdraw_attempt: string}>(`WITH chosen AS MATERIALIZED (
+      SELECT tenant,challenge_id FROM hosted_face_enrollments WHERE tenant=? AND status='retiring' AND retry_at<=?
+      ORDER BY retry_at,challenge_id LIMIT ? FOR UPDATE SKIP LOCKED)
+      UPDATE hosted_face_enrollments b SET retry_at=? FROM chosen c WHERE b.tenant=c.tenant AND b.challenge_id=c.challenge_id
+      RETURNING b.challenge_id,b.subject,b.withdraw_attempt`, tenant, now, batchSize, now+leaseMs);
   });
   // All calls use stable operation IDs. Distinct subjects can be reconciled in parallel.
   const outcomes = await Promise.all(due.map(async row => {

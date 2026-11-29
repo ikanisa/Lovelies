@@ -2,6 +2,7 @@ import { handleAudience } from './audience.ts';
 import { authenticate, assertActor, handleAuth } from './auth.ts';
 import { handleFaceAuth } from './face-auth.ts';
 import { handleHostedFaceAuth } from './hosted-face-auth.ts';
+import { reconcileHostedFaceWithdrawals } from './hosted-face-maintenance.ts';
 import { handleFaceProfile } from './face-profile.ts';
 import { handleSharing } from './sharing.ts';
 import { handleGallery } from './gallery.ts';
@@ -55,8 +56,10 @@ async function limitAuth(request:Request,ctx:AppContext,lane:string):Promise<voi
     await ctx.db.run('INSERT INTO request_limits(key,hits,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET hits=request_limits.hits+1',key,(slot+2)*60000);
   });
 }
-async function maintenanceAuthorized(request:Request,env:SupabaseEnv):Promise<boolean>{
-  const secret=env.INTERNAL_MAINTENANCE_SECRET;if(!secret||secret.length<32)return false;
+async function maintenanceAuthorized(request:Request,env:SupabaseEnv,scope:'application'|'hosted-face'):Promise<boolean>{
+  const {INTERNAL_MAINTENANCE_SECRET:all,LOVELIES_FACE_RECONCILE_TOKEN:face}=env;
+  const secret=scope==='hosted-face'?face:all;
+  if(!secret||secret.length<32||face===all)return false;
   const candidate=request.headers.get('authorization')??'';
   return (await digest(candidate))===(await digest('Bearer '+secret));
 }
@@ -126,8 +129,13 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
           const available=ready&&!missing.length&&inferenceReady!==false;
           response=ok({status:available?'ok':'unavailable',service:'lovelies-supabase-api',database:'supabase_postgresql',database_ready:ready,schema_version:version,missing,
             ...(path==='/ready'?{inference_ready:inferenceReady}:{}),verification:'registered_face_comparison',liveness_required:false,hosted_provider_acceptance:false},available?200:503);
+        }else if(path==='/_internal/hosted-face/maintain'&&request.method==='POST'){
+          if(!await maintenanceAuthorized(request,ctx.env,'hosted-face'))throw new ApiError(404,'route_not_found');
+          await requireCurrentDatabase();
+          await reconcileHostedFaceWithdrawals(request,ctx);
+          response=ok({reconciled:true});
         }else if(path==='/_internal/maintenance'&&request.method==='POST'){
-          if(!await maintenanceAuthorized(request,ctx.env))throw new ApiError(404,'route_not_found');
+          if(!await maintenanceAuthorized(request,ctx.env,'application'))throw new ApiError(404,'route_not_found');
           await requireCurrentDatabase();
           const result=await maintain(ctx);response=ok(result,result.maintenance_errors||result.failed?503:200);
         }else{
