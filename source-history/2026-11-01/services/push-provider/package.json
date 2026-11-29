@@ -1,0 +1,25 @@
+{
+  "name": "@lovelies/push-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "check": "node ../../scripts/check-service-source.mjs push-provider",
+    "migrate": "node src/migrate.mjs",
+    "ledger:start": "node src/ledger-server.mjs"
+  },
+  "dependencies": {
+    "postgres": "3.4.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.3.14",
+    "esbuild": "0.28.1",
+    "miniflare": "4.20260714.0",
+    "wrangler": "4.112.0"
+  }
+}

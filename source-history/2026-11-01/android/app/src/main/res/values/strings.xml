@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Lovelies</string>
+    <string name="search_photos">Search your photos</string>
+    <string name="add_photos">Add Photos</string>
+    <string name="previous">Previous</string>
+    <string name="next">Next</string>
+    <string name="show_controls">Show controls</string>
+    <string name="save_original">Save Original</string>
+    <string name="share_original">Share Original</string>
+    <string name="notification_channel">Lovelies updates</string>
+    <string name="notification_title">Lovelies</string>
+    <string name="notification_body">Open Lovelies to check your updates.</string>
+    <string name="back">Back</string>
+    <string name="clear_search">Clear search</string>
+    <string name="filters">Filters</string>
+    <string name="zoom_photo">Zoom photo</string>
+    <string name="reset_zoom">Reset zoom</string>
+    <string name="show_photo_controls">Show photo controls</string>
+    <string name="hide_photo_controls">Hide photo controls</string>
+    <string name="privacy_policy">Privacy Policy</string>
+    <string name="terms_of_use">Terms of Use</string>
+    <string name="account_deletion_help">Account Deletion</string>
+    <string name="legal_link_unavailable">Policy unavailable</string>
+    <string name="legal_link_unavailable_detail">This policy has not been configured for this build. Contact support from Help Center.</string>
+    <string name="legal_link_open_failed">A browser could not open this policy. Please try again when a browser is available.</string>
+    <string name="loaded_photo_count">%1$s loaded</string>
+    <string name="photo_status">%1$s · %2$s</string>
+    <string name="photo_summary">%1$s · %2$s</string>
+    <string name="photos_processed">%1$s processed. Review matched people before sharing.</string>
+    <string name="photos_in_subset">%1$s in their subset</string>
+    <string name="photos_available">%1$s available</string>
+    <string name="include_person">Include %1$s</string>
+    <string name="open_person">Open %1$s</string>
+    <string name="photo_of_total">Photo %1$d of %2$d</string>
+    <!-- Deliberate Compose UI 1.9.4 accessibility overrides: the library has no
+         Kinyarwanda selection-state resources. These private names preserve our
+         paired English/Kinyarwanda labels in its accessibility delegate.
+         Recheck both private names and library translations on Compose upgrades. -->
+    <string name="selected" tools:override="true">Selected</string>
+    <string name="not_selected" tools:override="true">Not selected</string>
+    <plurals name="photo_count"><item quantity="one">%d photo</item><item quantity="other">%d photos</item></plurals>
+    <plurals name="person_count"><item quantity="one">%d person</item><item quantity="other">%d people</item></plurals>
+    <string name="a11y_close">Close</string>
+    <string name="a11y_continue_preview">Continue preview</string>
+    <string name="a11y_preview_paused">Preview paused. This screen uses sample progress.</string>
+    <string name="a11y_loading">Loading</string>
+    <string name="a11y_camera_loading">Preparing camera</string>
+    <string name="a11y_profile_photos">Profile photos</string>
+    <string name="a11y_profile_favorites">Profile favorites</string>
+    <string name="a11y_profile_people">Profile people</string>
+    <string name="a11y_more_matched_people">More matched people</string>
+    <!-- Audience eligibility: separate guardian choices do not grant media access. -->
+    <string name="audience_title">Age and guardian consent</string>
+    <string name="audience_intro">Lovelies is for people aged 13 or older. Choose your age range before using the camera or selecting photos.</string>
+    <string name="audience_age_label">Your age range</string>
+    <string name="audience_under13">Under 13</string>
+    <string name="audience_13_17">13 to 17</string>
+    <string name="audience_18_plus">18 or older</string>
+    <string name="audience_save_age">Save age range</string>
+    <string name="audience_choose_age">Choose your age range to continue.</string>
+    <string name="audience_check_required">Check your age and guardian permission status before continuing.</string>
+    <string name="audience_under13_blocked">Lovelies is not available to people under 13. No selfies or photos are needed. You can still get help or request deletion.</string>
+    <string name="audience_guardian_pending">A parent or guardian must request each purpose and complete an independent review before you can continue.</string>
+    <string name="audience_eligible">Face sign-in is allowed by your current age and guardian permissions. Other purposes need their own approval and your consent.</string>
+    <string name="audience_guardian_heading">Support a young person</string>
+    <string name="audience_guardian_intro">Use the request reference and revision provided by the young person. You must use your own registered adult account. An independent reviewer checks adulthood and parental responsibility.</string>
+    <string name="audience_create_request">Create guardian request</string>
+    <string name="audience_request_heading">Guardian request</string>
+    <string name="audience_request_reference">Request reference</string>
+    <string name="audience_request_revision">Request revision</string>
+    <string name="audience_request_reference_value">%1$s\nRevision %2$d</string>
+    <string name="audience_request_share">Show this reference and revision to your parent or guardian. They use their own account to request an independent review. No invitation message is sent.</string>
+    <string name="audience_request_waiting">Waiting for a guardian</string>
+    <string name="audience_relationship">I am this person’s parent or legal guardian</string>
+    <string name="audience_purpose_auth">Face sign-in</string>
+    <string name="audience_purpose_matching">Photo matching</string>
+    <string name="audience_purpose_processing">Processing uploaded photos</string>
+    <string name="audience_claim">Request independent review</string>
+    <string name="audience_claim_limit">This request alone enables no camera or photo access. Each approved purpose still needs the young person’s own consent. A guardian cannot see their photos through this process.</string>
+    <string name="audience_withdraw">Withdraw guardian permission</string>
+    <string name="audience_withdraw_detail">This stops the approved purposes and retires affected photo access. Later approval does not restore old consent or sharing permissions.</string>
+    <string name="audience_saved_change">A saved permission change has an unconfirmed result. Check status or retry that exact saved change before submitting another.</string>
+    <string name="audience_change_retired">The saved permission change ended without a confirmed result after service recovery. Review your current eligibility and confirm a fresh choice to continue.</string>
+    <string name="audience_retry_saved">Retry saved permission change</string>
+    <string name="audience_privacy_deletion">Privacy and deletion</string>
+    <string name="audience_check_sign_in">Check face sign-in permission</string>
+    <string name="audience_response_error">We could not verify the permission response. The camera and photo selection remain unavailable. Check status or get help.</string>
+    <string name="audience_details_changed">Permission details changed. Check status before submitting again. An age change from a minor account needs independent review.</string>
+    <string name="audience_request_unavailable">This request is unavailable to your account. Check the exact reference or ask the young person for a current request.</string>
+    <string name="audience_request_active">A current guardian request already exists. Check its status before creating another.</string>
+    <string name="audience_review_required">A separate registered adult and an independent reviewer are required. A checkbox or request reference cannot approve permission.</string>
+    <string name="audience_purpose_status">%1$s: %2$s</string>
+    <string name="audience_not_approved">Not currently approved</string>
+    <string name="audience_guardian_restore">Your saved guardian request is still linked to this account. Check its current status; you can withdraw permission even if your own product access is restricted.</string>
+    <string name="audience_privacy_export_pending">Your original export request has an unconfirmed result. Check that saved request; a new request will not replace it.</string>
+    <string name="audience_check_export_request">Check saved export request</string>
+    <string name="audience_operation_conflict">The saved request conflicts with the server receipt. Keep this request and get help before making another change.</string>
+    <string name="audience_withdrawal_pending">Guardian withdrawal is saved, but completion is not confirmed. Check status or retry the same saved withdrawal. Other permission changes will not replace it.</string>
+    <string name="audience_retry_withdrawal">Retry saved withdrawal</string>
+    <string name="service_temporarily_unavailable">Lovelies is temporarily unavailable. Please try again later.</string>
+    <string name="push_system_disabled">Android notifications are off for Lovelies or its updates channel. Open notification settings to allow them.</string>
+    <string name="push_status_pending">This device’s notification change is awaiting confirmation. Open Lovelies again to check its saved status. Your current on/off preference is preserved.</string>
+    <string name="push_open_settings">Open notification settings</string>
+    <string name="support_load_more">Load more requests</string>
+    <string name="export_session_changed">Your session changed while preparing the export. Choose Save again from your current account.</string>
+    <string name="export_delivery_expired">This private export delivery has expired or its staged copy is unavailable. Refresh your requests; if the export was already delivered, request a new export.</string>
+    <string name="export_delivery_pending">Finish saving the pending export before choosing another request.</string>
+    <string name="export_storage_unavailable">The export’s local save status could not be confirmed. Keep this app’s data and retry from this account.</string>
+    <string name="notifications_load_more">Load more notifications</string>
+    <string name="collection_page_error">This list could not be continued safely. Refresh it to load the current requests or notifications.</string>
+    <string name="session_retirement_unconfirmed">Sign-out is not durably confirmed. Keep the app open and retry after unlocking the device.</string>
+</resources>
