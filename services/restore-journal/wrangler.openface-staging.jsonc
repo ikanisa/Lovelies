@@ -1,0 +1,13 @@
+{
+  "name": "lovelies-openface-stage-journal",
+  "account_id": "2209b915a85b1c11cee79b7806c6e73b",
+  "main": "src/openface-staging-worker.mjs",
+  "compatibility_date": "2026-07-21",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {"enabled": false, "logs": {"enabled": false, "invocation_logs": false}},
+  "vars": {"SUPABASE_PROJECT_ID": "ltqfplqevxztlswlzexn"},
+  "triggers": {"crons": ["7,22,37,52 * * * *"]},
+  "durable_objects": {"bindings": [{"name": "RESTORE_JOURNAL", "class_name": "RestoreJournal"}]},
+  "migrations": [{"tag": "openface-stage-v1", "new_sqlite_classes": ["RestoreJournal"]}]
+}

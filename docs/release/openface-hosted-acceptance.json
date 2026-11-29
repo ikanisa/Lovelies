@@ -1,0 +1,151 @@
+{
+  "schema": "lovelies-hosted-openface-acceptance/1",
+  "observed_at_utc": "2026-11-29T09:10:26+00:00",
+  "scope": "Hosted Lovelies staging signup, returning sign-in, session authority, withdrawal and separately consented engine matching",
+  "supabase": {
+    "project": "ltqfplqevxztlswlzexn",
+    "staging_endpoint": "https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-openface-staging",
+    "function": {
+      "ezbr_sha256": "b9d4582891ffa935ef3cc1620e609f743751ef06a58563445247a5bf9e6db4e2",
+      "slug": "lovelies-openface-staging",
+      "status": "ACTIVE",
+      "updated_at": 1795942861428,
+      "verify_jwt": false,
+      "version": 4
+    },
+    "authentication": "dedicated qualification header followed by the normal Lovelies guest, registered and signed-device controls",
+    "uncredentialed_policy_http_status": 401,
+    "temporary_setup_and_preflight_functions_removed": true
+  },
+  "postgres": {
+    "staging_database": "lovelies_openface_stage",
+    "stage_readback_after_withdrawal": {
+      "ok": true,
+      "step": "readback",
+      "version": 15,
+      "valid_binding": 1,
+      "pilot_accounts": 12,
+      "active_links": 0,
+      "pending_removals": 0
+    },
+    "primary_readback": {
+      "database": "postgres",
+      "schema_version": 13,
+      "accounts": 0,
+      "face_profiles": 0,
+      "restore_control_rows": 0,
+      "hosted_face_enrollments_present": false
+    }
+  },
+  "cloudflare": {
+    "engine": "openface-engine-staging",
+    "serving_version": "e772403d-dbe9-4239-96d4-73718709ba2e",
+    "traffic_percent": 100,
+    "tenant": "lovelies",
+    "authentication_consent_version": "registered-face-opencv-v1",
+    "matching_consent_version": "photo-policy-v1",
+    "readback_after_withdrawal": {
+      "ready": true,
+      "auth_profiles": 0,
+      "match_profiles": 0,
+      "fingerprint": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907",
+      "model": "opencv-yunet-sface-2021dec-v1"
+    },
+    "maximum_registrations_per_purpose_in_staging": 100,
+    "staging_journal_worker": "lovelies-openface-stage-journal",
+    "journal_version": "daefdedb-be46-4330-8ce9-f48ee7afcec5",
+    "journal_traffic_percent": 100,
+    "withdrawal_reconciliation_cron_utc": "7,22,37,52 * * * *",
+    "authenticated_maintenance_http_status": 200,
+    "maintenance_response": {
+      "reconciled": true
+    }
+  },
+  "fixtures": {
+    "mannequin.jpg": "ad650b10b168f75a2f99fdf300ac034ba6f4f8c64b31ba06c56af308e9ea2e8c",
+    "mannequin-returning.jpg": "08ba23e54e17c01282fda0c43319dd225949b2451a16709ce5a34d9f8ebc9a07"
+  },
+  "hosted_app_journey": {
+    "supabase_api": "staging_edge",
+    "postgres": "hosted",
+    "cloudflare_transport": "hosted_server",
+    "input": "two_hash_pinned_mannequin_captures",
+    "signup": "one_signed_capture",
+    "returning": "new_guest_new_key_one_signed_capture",
+    "original_account_profile_and_revision": true,
+    "saved_profile_name_restored": true,
+    "same_roles_and_entitlements": true,
+    "returning_session_refreshed": true,
+    "new_device_and_session": true,
+    "old_guest_revoked": true,
+    "signed_owner_withdrawal": true,
+    "withdrawn_session_rejected": true,
+    "withdrawn_return_denied": true,
+    "status": "passed"
+  },
+  "standalone_matching": {
+    "matching_enrollment": 201,
+    "one_to_many": true,
+    "one_to_one": true,
+    "matching_results_contained_no_session_or_grant": true,
+    "withdrawal": true,
+    "tenant": "lovelies",
+    "environment": "staging",
+    "matching_profiles_after": 0,
+    "source": "two_synthetic_mannequin_jpegs",
+    "transport": "cloudflare_service_binding"
+  },
+  "direct_supabase_to_cloudflare_preflight": {
+    "at": "2026-11-29T08:17:58.000Z",
+    "unauthorized": 401,
+    "authorized": {
+      "status": 200,
+      "ok": true,
+      "stage": "exchange_return",
+      "cleanup": true,
+      "empty_after": true,
+      "model_pin": "d8f8319b5d709afcfbb6c988e15b068e7ec117a447fed3d7cfcec09a36622907"
+    }
+  },
+  "resolved_during_qualification": {
+    "observed": "An early run reached the restored profile and then failed on signed withdrawal because the staging photo-policy version was absent.",
+    "action": "Configured the staging notice, recovered and withdrew the known synthetic record, then repeated the complete journey.",
+    "fixture_recovery": {
+      "status": "passed",
+      "operation": "recovered_and_withdrew_pinned_pilot_identity"
+    }
+  },
+  "local_checks": {
+    "hosted_face_tests": {
+      "tests": 20,
+      "pass": 20,
+      "fail": 0,
+      "skipped": 0
+    },
+    "javascript_client_tests": {
+      "tests": 59,
+      "pass": 59,
+      "fail": 0,
+      "skipped": 0
+    },
+    "standard_backend_build": "passed",
+    "dedicated_staging_entrypoint_deno_check": "passed"
+  },
+  "qualified_files_sha256": {
+    "services/supabase-api/src/hosted-openface-client.ts": "00ba61dc96aab87c96c4d9a29fae2ffe2ffddc7800d1b7b1a6f44180101585c8",
+    "services/supabase-api/src/hosted-face-auth.ts": "c39b7f969a2e919a1e775c3a314eaeb8754949996b3ececb8866ce6917d4265d",
+    "services/supabase-api/src/hosted-face-database.ts": "7c121e0a94f8aacd3d4a79eeb5f8b0ae61549c6b830f8a30842a55acb93e2373",
+    "supabase/functions/lovelies-api/index.ts": "620eb5b550edb3e832ffb0b624a4c91f545c7046755cc27f44d219d281d1dbd5",
+    "supabase/functions/lovelies-openface-staging/index.ts": "265fd8bbb75836eab204b017341b6b2555856d872e59f8a77a5ca9da036e9592",
+    "supabase/operations/20261129120000_lovelies_hosted_openface.sql": "dd89947710de2d6e4214966ded871d4be2212c7b59d79f4ff7bf5ea4a7ed12ff",
+    "services/restore-journal/src/openface-staging-worker.mjs": "613941a57691d0732831d927db2701f3bec1a194ec77b5a433de79d0c8a09175",
+    "services/supabase-api/test/hosted-openface-journey.mjs": "a443f6c8d3880ad6fe579c9ed4d4b02fb4a5ad0fa015b5ad61f27b85e3504287"
+  },
+  "pending": [
+    "Approval and provisioning of the production OpenFace tenant and purpose configuration",
+    "Lovelies primary database v14/v15 migration, hosted-face extension and serving restore journal qualification",
+    "Production lovelies-api deployment, scheduled withdrawal reconciliation and operational acceptance",
+    "Physical-device capture, native application integration and store releases"
+  ],
+  "matching_scope": "Engine 1:1 and 1:N with separate matching enrollment. The Lovelies photo-sharing and discovery workflow retains its separate consent and permissions."
+}

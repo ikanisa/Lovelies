@@ -6,6 +6,7 @@ import { beginFaceChallengeMediaWrite, completeUndispatchedMediaWrite, settleMed
 import { lifecycleOperation, lifecycleAuthority, commitLifecycle } from './face-profile.ts';
 import type { RestoreTransactionScope } from './restore-transaction.ts';
 import { selectedGeneration, assertGeneration } from './inference-generation.ts';
+import { abandonFaceEnrollment, assertHostedConsent, bindFaceEnrollment, stageHostedEnrollment } from './hosted-face-auth.ts';
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_TEMPLATE_BYTES = 64 * 1024;
 const CHALLENGE_MS = 120000;
@@ -177,7 +178,7 @@ function boundedText(value: unknown, maximum = 128): string {
         throw new ApiError(400, 'invalid_input');
     return value;
 }
-async function publicKey(value: unknown): Promise<JsonWebKey> {
+export async function publicKey(value: unknown): Promise<JsonWebKey> {
     const key = record(value);
     if (key.kty !== 'EC' || key.crv !== 'P-256' || key.d != null ||
         Object.keys(key).some(name => !['kty', 'crv', 'x', 'y', 'ext', 'key_ops'].includes(name)) ||
@@ -973,7 +974,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, maximum: num
         reader.releaseLock();
     }
 }
-function validImage(bytes: Uint8Array, mime: string): boolean {
+export function validImage(bytes: Uint8Array, mime: string): boolean {
     if (mime === 'image/jpeg')
         return bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
     if (mime === 'image/png')
@@ -1222,16 +1223,28 @@ type ManagedFaceCompletion = {
     beforeUpgrade(input: Readonly<{account: string; session: string; challenge: string; successor: string; manifestHash: string; device: string}>, restore: RestoreTransactionScope): Promise<void>;
     bindSuccessor(account: string, predecessor: string, successor: PreparedSession): Promise<void>;
 };
-async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext, managed?: ManagedFaceCompletion): Promise<Response> {
+async function complete(request: Request, purpose: 'registration' | 'login' | 'lifecycle', ctx: AppContext, managed?: ManagedFaceCompletion, linkHosted = false): Promise<Response> {
     verifierAvailable(ctx);
     const input = await jsonBody(request, 2048), challenge = (await getChallenge(uuid(input.challenge_id), ctx));
-    if (Object.keys(input).some(key => !['challenge_id', 'device_signature'].includes(key)) || (purpose === 'lifecycle' ? !(await lifecycleOperation(challenge.id, ctx)) : challenge.purpose !== purpose))
+    if (Object.keys(input).some(key => !(linkHosted ? ['challenge_id', 'device_signature', 'consent'] : ['challenge_id', 'device_signature']).includes(key)) || (purpose === 'lifecycle' ? !(await lifecycleOperation(challenge.id, ctx)) : challenge.purpose !== purpose))
         throw new ApiError(400, 'challenge_scope_invalid');
     (await assertChallenge(challenge, ctx));
     const recovery = (await ctx.db.one<RecoveryIntent>('SELECT * FROM face_recovery_intents WHERE challenge_id=?', challenge.id));
     const lifecycle = (await lifecycleOperation(challenge.id, ctx));
     if (lifecycle && purpose !== 'lifecycle')
         throw new ApiError(400, 'challenge_scope_invalid');
+    const linkingActor = linkHosted ? await authenticate(request, ctx) : null;
+    const assertLinkActor = async () => {
+        if (!linkHosted) return;
+        if (!ctx.env.HOSTED_OPENFACE) throw new ApiError(503, 'hosted_face_unavailable');
+        if (!linkingActor || linkingActor.authMethod !== 'registered_face' || linkingActor.accountId !== challenge.account_id ||
+            purpose !== 'login' || recovery || lifecycle || !challenge.profile_id) throw new ApiError(403, 'enrollment_scope_invalid');
+        await assertEnrollmentActor(linkingActor, ctx);
+        if (!await ctx.db.one('SELECT id FROM sessions WHERE id=? AND account_id=? AND device_id=? AND device_revision=?',
+            linkingActor.sessionId, challenge.account_id, challenge.device_id, challenge.device_revision)) throw new ApiError(403, 'enrollment_scope_invalid');
+        assertHostedConsent(input.consent, ctx);
+    };
+    await assertLinkActor();
     if (purpose === 'registration') {
         const actor = await authenticate(request, ctx);
         if (actor.accountId !== challenge.account_id || actor.sessionId !== challenge.session_id)
@@ -1246,13 +1259,15 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
         new Set(rows.map(row => row.sha256)).size !== rows.length ||
         rows.reduce((total, row) => total + row.byte_size, 0) > MAX_CAPTURE_BYTES)
         throw new ApiError(409, 'captures_incomplete');
-    await verifyDevice(challenge, { ...deviceEnvelope(challenge), step: 'complete', capture_manifest: manifest(rows) }, input.device_signature, ctx);
+    await verifyDevice(challenge, { ...deviceEnvelope(challenge), step: linkHosted ? 'link_hosted' : 'complete',
+        capture_manifest: manifest(rows), ...(linkHosted ? { consent: input.consent } : {}) }, input.device_signature, ctx);
     const predecessor = managed ? await managed.predecessor(challenge.account_id, challenge.session_id, challenge.device_id) : null;
     (await ctx.db.transaction(async () => {
         (await assertChallenge(challenge, ctx));
         (await ctx.db.run(`UPDATE auth_challenges SET status='verifying',attempts=attempts+1 WHERE id=?`, challenge.id));
     }));
-    let templateKey: string | null = null, templateWriteStarted = false, committed = false;
+    let templateKey: string | null = null, templateWriteStarted = false, committed = false, hostedDispatched = false;
+    let hostedStage: Awaited<ReturnType<typeof stageHostedEnrollment>> | undefined;
     activeFaceVerifiers(ctx).add(challenge.id);
     try {
         const verdict = await privateVerdict(challenge, rows, ctx);
@@ -1310,6 +1325,22 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
                 bytes.fill(0);
             }
         }
+        if (linkHosted || (!managed && ctx.env.HOSTED_OPENFACE && purpose === 'registration' && challenge.profile_id === null)) {
+            const front = rows[0];
+            const recheck = async () => { await assertChallenge(challenge, ctx, 'verifying'); await assertLinkActor(); };
+            await recheck();
+            if (front.byte_size > 4 * 1024 * 1024 || !['image/jpeg', 'image/png'].includes(front.mime)) throw new ApiError(422, 'face_capture_rejected');
+            const stored = await ctx.env.QUARANTINE.get(front.object_key);
+            if (!stored || stored.size !== front.byte_size) throw new ApiError(409, 'capture_unavailable');
+            const bytes = await readBounded(stored.body, front.byte_size, recheck);
+            try {
+                if (bytes.length !== front.byte_size || await digest(bytes) !== front.sha256) throw new ApiError(409, 'capture_changed');
+                hostedDispatched = true;
+                hostedStage = await stageHostedEnrollment(ctx, { challengeId: challenge.id, accountId: challenge.account_id,
+                    consentId: challenge.consent_id, consentVersion: challenge.policy_version, bytes, contentType: front.mime,
+                    signal: request.signal }, recheck);
+            } finally { bytes.fill(0); }
+        }
         const account = (await ctx.db.one<AccountRow>('SELECT * FROM accounts WHERE id=?', challenge.account_id))!;
         const profileEpoch = (purpose === 'registration' || lifecycle) ? (challenge.profile_auth_epoch ?? 0) + 1 : challenge.profile_auth_epoch!;
         const accountEpoch = purpose === 'registration' || recovery || lifecycle ? challenge.auth_epoch + 1 : challenge.auth_epoch;
@@ -1318,6 +1349,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
             consentId: challenge.consent_id, deviceId: challenge.device_id, deviceRevision: challenge.device_revision }, ctx);
         (await ctx.db.transaction(async restore => {
             (await assertChallenge(challenge, ctx, 'verifying'));
+            await assertLinkActor();
             if (managed) await managed.beforeUpgrade({account: account.id, session: predecessor!, challenge: challenge.id,
                 successor: prepared.id, device: challenge.device_id, manifestHash: await digest(stable(manifest(rows)))}, restore);
             if (purpose === 'registration') {
@@ -1357,6 +1389,7 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
                 (await ctx.db.run('UPDATE sessions SET revoked_at=?,refresh_consumed_at=? WHERE account_id=? AND revoked_at IS NULL', now, now, account.id));
                 (await ctx.db.run(`UPDATE auth_challenges SET status='cancelled',used_at=? WHERE account_id=? AND id<>? AND used_at IS NULL`, now, account.id, challenge.id));
             }
+            if (hostedStage) await bindFaceEnrollment(ctx, hostedStage, profileId!, revision!);
             (await ctx.db.run(`UPDATE auth_challenges SET status='used',used_at=? WHERE id=?`, ctx.now(), challenge.id));
             assertGeneration(challenge.engine_identity, ctx.env);
             (await insertPreparedSession(prepared, ctx));
@@ -1371,10 +1404,11 @@ async function complete(request: Request, purpose: 'registration' | 'login' | 'l
         (await ctx.db.transaction(async () => {
             const current = (await getChallenge(challenge.id, ctx));
             if (current.status === 'verifying' && current.used_at === null) {
-                const retry = error instanceof ApiError && error.status === 503 && current.expires_at > ctx.now() && current.attempts < 3;
+                const retry = !hostedDispatched && error instanceof ApiError && error.status === 503 && current.expires_at > ctx.now() && current.attempts < 3;
                 (await ctx.db.run('UPDATE auth_challenges SET status=?,used_at=? WHERE id=?', retry ? 'pending' : 'failed', retry ? null : ctx.now(), current.id));
             }
         }));
+        if (hostedDispatched) await abandonFaceEnrollment(ctx, challenge.id);
         throw error;
     }
     finally {
@@ -1501,6 +1535,8 @@ export async function handleFaceAuth(request: Request, ctx: AppContext): Promise
         return (await uploadProof(request, uuid(proof[1]), Number(proof[2]), ctx));
     if (request.method === 'POST' && path === '/auth/face/registration/complete')
         return (await complete(request, 'registration', ctx));
+    if (request.method === 'POST' && path === '/auth/face/link/complete')
+        return complete(request, 'login', ctx, undefined, true);
     if (request.method === 'POST' && path === '/auth/face/profile/complete')
         return (await complete(request, 'lifecycle', ctx));
     if (request.method === 'POST' && path === '/auth/face/complete')

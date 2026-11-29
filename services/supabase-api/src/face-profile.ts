@@ -1,4 +1,5 @@
 import { assertAudienceCapability } from './audience.ts';
+import { HOSTED_AUTH_MODEL } from './hosted-face-auth.ts';
 import { ApiError, digest, jsonBody, ok, record, stable, uuid, type AppContext } from './types.ts';
 import { authenticate, opaque, type AccountRow } from './auth.ts';
 import { assertRegisteredActor } from './operations.ts';
@@ -490,6 +491,7 @@ async function action(request: Request, ctx: AppContext): Promise<Response> {
             (await invalidateRecipientProfile(row.account_id, ctx));
         }
         if (input.action === 'resume') {
+            if (profile.model_id === HOSTED_AUTH_MODEL) throw new ApiError(409, 'photo_profile_required');
             await assertAudienceCapability(ctx, row.account_id, 'photo_matching');
             (await ctx.db.run("UPDATE consents SET status='revoked',revoked_at=? WHERE account_id=? AND purpose='photo_matching' AND status='granted'", ctx.now(), row.account_id));
             const id = crypto.randomUUID();

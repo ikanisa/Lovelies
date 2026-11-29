@@ -1,4 +1,5 @@
 import { UploadBodyReader, UPLOAD_BODY_SOURCE_TOTAL_MS, UPLOAD_MAX_SOURCE_BYTES } from './upload-body.ts';
+import { HOSTED_AUTH_MODEL } from './hosted-face-auth.ts';
 import { audienceContext, assertAudienceCapability } from './audience.ts';
 import { accountRoles } from './auth.ts';
 import { ApiError, digest, jsonBody, ok, stable, uuid, type Actor, type AppContext } from './types.ts';
@@ -177,6 +178,9 @@ async function preferences(request: Request, ctx: AppContext, actor: Actor): Pro
     return ok((await executeOperation(ctx, actor, intent, async restore => {
         (await assertMediaActor(ctx, actor));
         assertCurrentPolicy();
+        if (payload.photo_matching_consent === true && await ctx.db.one('SELECT id FROM face_profiles WHERE account_id=? AND model_id=?', actor.accountId, HOSTED_AUTH_MODEL)) {
+            throw new ApiError(409, 'photo_profile_required');
+        }
         const plan = await preferencePlan(ctx, actor.accountId, payload), facts = preferenceFacts(plan);
         // One saved preference action is atomic. Preserve the complete old
         // episodes; do not silently fit a prefix into a bounded journal plan.
@@ -350,6 +354,7 @@ async function sourceBytes(request: Request, ctx: AppContext, actor: Actor, id: 
     }
 }
 async function profilesForCapture(ctx: AppContext, ownerId: string, model: string): Promise<CapturedProfile[]> {
+    if (model === HOSTED_AUTH_MODEL) return [];
     const profiles = (await ctx.db.all<CapturedProfile>(`SELECT fp.id profile_id,fp.account_id,fp.revision,fp.model_id,
     fp.template_key,fp.template_digest,fp.consent_id matching_consent_id FROM face_profiles fp
     JOIN accounts a ON a.id=fp.account_id AND a.disabled_at IS NULL AND a.identity_state='registered_face'

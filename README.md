@@ -11,10 +11,11 @@ Cloudflare implementation remains available as preserved source/provenance.
 See [architecture and deployment inputs](docs/supabase-backend.md) and
 [current implementation and verification](docs/release-implementation-status.md).
 
-Anonymous app sessions upgrade only after the backend verifies all three signed
-profile captures. These are custom current-authority sessions, not Supabase
-managed Auth users. No privileged Supabase key is included in either native app
-or the operator browser.
+Lovelies upgrades an anonymous session after face verification. Its Cloudflare
+OpenFace integration supports single-selfie signup and sign-in to the original
+profile from a fresh installation. The existing three-capture registered-device
+flow also remains available. The Lovelies backend owns the account, credentials
+and entitlements. [Hosted account flow and staging](docs/openface-returning-signin-boundary.md)
 
 ```sh
 pnpm install --frozen-lockfile

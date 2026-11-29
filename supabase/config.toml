@@ -7,3 +7,8 @@ project_id = "lovelies"
 verify_jwt = false
 entrypoint = "./functions/lovelies-api/index.ts"
 import_map = "./functions/lovelies-api/deno.json"
+
+[functions.lovelies-openface-staging]
+verify_jwt = false
+entrypoint = "./functions/lovelies-openface-staging/index.ts"
+import_map = "./functions/lovelies-api/deno.json"

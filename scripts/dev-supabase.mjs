@@ -8,6 +8,7 @@ import {connectPostgres} from '../services/supabase-api/src/database.ts';
 import {SupabasePrivateBucket} from '../services/supabase-api/src/storage.ts';
 import {PostgresJobQueue} from '../services/supabase-api/src/jobs.ts';
 import {AuthenticatedService} from '../services/supabase-api/src/service-fetcher.ts';
+import {configuredHostedFace} from '../services/supabase-api/src/hosted-openface-client.ts';
 import {createModelServices} from '../services/supabase-api/src/model-services.ts';
 import {createApp,createHandler} from '../services/supabase-api/src/index.ts';
 import {RestoreJournalClient} from '../services/supabase-api/src/restore-journal.ts';
@@ -21,7 +22,7 @@ if(project.protocol==='https:'&&project.hostname!=='ltqfplqevxztlswlzexn.supabas
 for(const name of ['AUTH_SIGNING_SECRET','MEDIA_SIGNING_SECRET','INTERNAL_MAINTENANCE_SECRET'])if(required(name).length<32)throw new Error('Strong independent secret required: '+name);
 const journal=new RestoreJournalClient(required('RESTORE_JOURNAL_URL'),required('RESTORE_JOURNAL_TOKEN'));
 const db=connectPostgres(required('LOVELIES_DATABASE_URL'),process.env.LOVELIES_DATABASE_CA,new RestoreDatabaseFence(journal));
-const env={...process.env,APP_ENV:'local',PUBLIC_API_BASE_URL:`http://127.0.0.1:${port}`,
+const env={...process.env,HOSTED_OPENFACE:configuredHostedFace(name=>process.env[name]),APP_ENV:'local',PUBLIC_API_BASE_URL:`http://127.0.0.1:${port}`,
  PHOTOS:new SupabasePrivateBucket(project.href,required('LOVELIES_STORAGE_SECRET'),'lovelies-photos'),
  QUARANTINE:new SupabasePrivateBucket(project.href,required('LOVELIES_STORAGE_SECRET'),'lovelies-quarantine'),
  PRIVACY_EXPORTS:new SupabasePrivateBucket(project.href,required('LOVELIES_STORAGE_SECRET'),'lovelies-privacy-exports'),

@@ -41,6 +41,7 @@ export interface PhotoProcessorFetcher extends ServiceFetcher {
     fetch(input:string|Request|URL,init?:RequestInit,assertAuthority?:(stage:PhotoAuthorityStage,profile?:PhotoAuthorityProfile)=>Promise<void>):Promise<Response>;
 }
 export interface SupabaseEnv {
+    HOSTED_OPENFACE?: import('./hosted-openface-client.ts').HostedOpenFace;
     PHOTOS: PrivateBucket; QUARANTINE: PrivateBucket; PRIVACY_EXPORTS: PrivateBucket;
     PHOTO_JOBS: {send(body:unknown):Promise<void>};
     FACE_AUTH_VERIFIER?: ServiceFetcher; PHOTO_PROCESSOR?: PhotoProcessorFetcher;

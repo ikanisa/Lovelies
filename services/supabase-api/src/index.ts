@@ -1,6 +1,7 @@
 import { handleAudience } from './audience.ts';
 import { authenticate, assertActor, handleAuth } from './auth.ts';
 import { handleFaceAuth } from './face-auth.ts';
+import { handleHostedFaceAuth } from './hosted-face-auth.ts';
 import { handleFaceProfile } from './face-profile.ts';
 import { handleSharing } from './sharing.ts';
 import { handleGallery } from './gallery.ts';
@@ -154,8 +155,10 @@ function buildHandler(ctx:AppContext,candidate?:CandidateAuth):(request:Request)
             if(path==='/auth/anonymous'&&request.method==='POST')await limitAuth(request,ctx,'anonymous');
             if(path.startsWith('/auth/face/recovery/'))await limitAuth(request,ctx,'recovery');
             if(path.startsWith('/auth/face/profile/'))await limitAuth(request,ctx,'profile');
+            if(path.startsWith('/auth/face/identify/')||path.startsWith('/auth/face/enroll/')||path==='/auth/face/link/complete')
+              await limitAuth(request,ctx,'hosted-face');
             let handled:Response|null=null;
-            for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,handleDownloadV2,handleEntitlements,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
+            for(const handler of [handleAuth,handleAudience,handleFaceProfile,handleHostedFaceAuth,handleFaceAuth,handleIdentity,handleProfile,handleProcessing,handleSharing,handleGallery,handleDownloadV2,handleEntitlements,handleOperators,handleAdminUsers,handleNotifications,handleRetention,handlePrivacy]){
               handled=await handler(request,ctx);if(handled)break;
             }
             if(!handled)throw new ApiError(404,'route_not_found');response=handled;

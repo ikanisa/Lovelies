@@ -1,20 +1,38 @@
-# OpenFace returning sign-in boundary
+# Lovelies face signup and returning sign-in
 
-The server-only Lovelies client validates and calls the bounded private
-OpenFace identification service. This is not an enabled login route.
-It accepts a prepared vector and one complete set of eligible references
-for Lovelies only. It rejects a larger set rather than truncating it.
-The configured origin is HTTPS; the client follows no redirects and verifies
-the app, contract, request and selected subject before returning a match.
+Lovelies offers a hosted account flow using a single signed JPEG or PNG. Cloudflare OpenFace finds a subject inside the Lovelies authentication gallery. The Lovelies Supabase API owns the account, profile, roles, entitlements and session. Both signup and sign-in start from an anonymous Lovelies session. A returning installation generates its own device key and takes one selfie. It needs no saved handle, previous device, email address, phone number, WhatsApp number or OTP.
 
-The caller must verify the new-device capture and its one-use challenge,
-select only opted-in current references in the loaded processing space, and
-recheck the profile's current status and consent before atomically issuing
-a session. Neither the app backend client nor the OpenFace engine creates an
-account or issues a session from a lookup. No match or an ambiguous result
-has no subject. The existing registered-device flow is unchanged.
+## App contract
 
-The Cloudflare route, still-image embedding for a fresh returning capture,
-eligible-reference read, session issuance transaction and mobile UX are
-separate integration steps. No email, phone, passcode, old device or liveness
-requirement is added by this contract.
+| Step | Request | Result |
+| --- | --- | --- |
+| Read the notice version | `GET /auth/face/hosted/policy` | Returns the authentication purpose, policy version, supported formats, 4 MiB maximum and one required capture. |
+| Start as a guest | `POST /auth/anonymous` | The backend issues the guest access and refresh tokens. Existing Lovelies audience and guardian rules apply. |
+| Start signup | `POST /auth/face/enroll/challenge` | Send the guest bearer, a new P-256 public JWK and explicit current authentication consent. The challenge expires in two minutes. |
+| Start returning sign-in | `POST /auth/face/identify/challenge` | Uses the same inputs. Lovelies checks the identified account’s current consent, eligibility and registered profile. |
+| Complete either challenge | `POST /auth/face/{enroll or identify}/{challenge_id}/complete` | Send the signed still, using the same guest bearer. Success returns a Lovelies registered-face access token, refresh token, and the account, profile, revision and device identifiers. |
+| Resume the account | `GET /me`, `GET /me/entitlements`, `POST /auth/session/refresh` | A new device gets its own authenticated session for the original account. |
+| Withdraw | `POST /auth/face/profile/control` and `POST /auth/face/profile/action` | The current registered device signs the existing Lovelies withdrawal operation. Revocation is effective locally on commit. A durable job removes the Cloudflare subject and retries delivery when necessary. |
+
+The challenge request carries `device_public_jwk` and `consent: {purpose: "face_authentication", policy_version, granted: true}`. Use the server’s `device_proof` object and add `step: "complete"`, `capture_sha256`, `mime` and `byte_size`. Sign the canonical Lovelies JSON with ECDSA P-256/SHA-256. Send the unchanged image bytes with `Content-Type`, `X-Lovelies-Capture-SHA256`, `X-Lovelies-Capture-Bytes` and the base64url `X-Lovelies-Device-Signature`. The proof binds the intent, guest session, current device key, nonce, policy and exact capture. A consumed or expired challenge requires a fresh challenge and signature. [Executable client journey](../services/supabase-api/test/hosted-openface-journey.mjs)
+
+The backend exchanges each OpenFace grant under the correct operation, tenant and subject before issuing a session. The private database binds an opaque subject and encrypted face record to the active Lovelies account, profile revision and authentication consent. Cloudflare credentials, grants and face records stay on the server. Existing three-capture clients continue to use the registered-reference flow. With hosted authentication configured, that flow can link a verified front capture. An existing registered user can explicitly link their original profile through `POST /auth/face/link/complete` after a fresh signed legacy challenge. [Account implementation](../services/supabase-api/src/hosted-face-auth.ts) · [Private database extension](../supabase/operations/20261129120000_lovelies_hosted_openface.sql)
+
+Photo-library discovery uses its own photo-matching consent, enrollment and approval process. An authentication-only profile cannot grant photo access or be used as a photo-discovery template. The pre-existing prepared-vector adapter remains available for callers of its separately bounded identification service. [Photo processing](../services/supabase-api/src/processing.ts) · [Prepared-vector client](../services/supabase-api/src/openface-identification-client.ts)
+
+## Hosted staging
+
+The project `ltqfplqevxztlswlzexn` serves the pilot at `https://ltqfplqevxztlswlzexn.supabase.co/functions/v1/lovelies-openface-staging`. Operator access uses the dedicated pilot header. The function selects the `lovelies_openface_stage` PostgreSQL database and the separately initialized `lovelies-openface-stage-journal` on Cloudflare. Its own signing key issues pilot sessions. OpenFace uses the `lovelies` tenant on `openface-engine-staging`. The stage serves the notice version `registered-face-opencv-v1`. The pilot header is restricted to qualification and must stay out of distributed clients. [Staging entrypoint](../supabase/functions/lovelies-openface-staging/index.ts)
+
+The pilot uses the canonical schema through v15 plus the hosted-face extension. Its staging-only installer recognizes Supabase’s expired, provider-managed CLI login when its only membership is the already-trusted database owner. It checks membership, expiry, grantor and role flags, and requires the exact staging database. The production database remains on its own rollout. [Pilot schema preparation](../scripts/stage-openface-pilot-schema.mjs) · [Supabase’s CLI role](https://supabase.com/kb/troubleshooting/cant-revoke-a-role-membership-granted-by-supabase_admin-d08922)
+
+On 29 November 2026 the hosted API enrolled a synthetic mannequin using one signed still. A fresh software client used a new guest session, a new device key and a second still to recover the original account, saved profile name, roles and entitlements. Its new session refreshed. Signed withdrawal then blocked both the issued session and a subsequent face sign-in. Provider readback showed zero active Lovelies face links, zero pending removals and empty Cloudflare authentication and matching galleries. A separate matching enrollment passed both verification against a named reference and search across the Lovelies collection. [Hosted acceptance record](release/openface-hosted-acceptance.json)
+
+The staging journal Worker calls the authenticated withdrawal reconciliation route every 15 minutes. A direct authenticated call returned HTTP 200, and Cloudflare reported the deployed schedule. [Scheduled handler](../services/restore-journal/src/openface-staging-worker.mjs)
+
+## Remaining production work
+
+1. Approve production authentication and matching purposes individually. Set the Lovelies production consent versions, collection limits and server credentials on the production OpenFace deployment. [Cloudflare client](../services/supabase-api/src/hosted-openface-client.ts)
+2. Bring the primary Lovelies database from v13 to v15, qualify its serving restore journal, then apply the private hosted-face extension and verify withdrawal reconciliation there. The staging database used for this run already has v15 and the extension. [Schema lineage](release/schema-lineage-reconciliation.md) · [Hosted-face extension](../supabase/operations/20261129120000_lovelies_hosted_openface.sql)
+3. Configure the normal Lovelies API with `LOVELIES_OPENFACE_URL`, `LOVELIES_OPENFACE_AUTH_KEY` and `LOVELIES_OPENFACE_ADMIN_KEY`. Deploy the production `lovelies-api` function, schedule its existing maintenance job, and repeat enrollment, fresh-client return, refresh, withdrawal and recovery through the production route. Verify monitoring, rollback thresholds and the intended cohort's capacity. [Deployment inputs](release/deployment-inputs.md)
+4. In the deferred device phase, connect the native Lovelies signup and login screens. Exercise camera capture, signed enrollment, a second physical device, matching consent and withdrawal on iOS and Android before release.

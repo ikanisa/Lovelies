@@ -3,6 +3,7 @@ import { unsupportedCleanupScanCounts } from './cleanup-scan.ts';
 import { ApiError, digest, stable, record, type AppContext, type Database } from './types.ts';
 import { cleanupFaceProofs } from './face-auth.ts';
 import { finishLifecycleCleanup } from './face-profile.ts';
+import { maintainHostedFaces } from './hosted-face-database.ts';
 import { processPhotoJob, flushPhotoOutbox } from './processing.ts';
 import { processPrivacyJob, flushPrivacyCleanup } from './privacy.ts';
 import { processNotificationJob, flushNotificationOutbox } from './notifications.ts';
@@ -156,7 +157,7 @@ export async function maintain(ctx:AppContext):Promise<{processed:number;failed:
   return ctx.db.invocation(async()=>{
     let maintenance_errors=0;
     let retention:RetentionSummary={status:'unavailable',verified:null,pending:null,failed:null};
-    for(const task of [maintainAudience,cleanupFaceProofs,flushPhotoOutbox,expireUploads,flushPrivacyCleanup,finishLifecycleCleanup,flushNotificationOutbox,runRetention,pruneRefreshDeliveries]){
+    for(const task of [maintainAudience,cleanupFaceProofs,flushPhotoOutbox,expireUploads,flushPrivacyCleanup,finishLifecycleCleanup,maintainHostedFaces,flushNotificationOutbox,runRetention,pruneRefreshDeliveries]){
       try{
         const result=await ctx.db.invocation<Awaited<ReturnType<typeof task>>>(()=>task(ctx));
         if(task===runRetention){

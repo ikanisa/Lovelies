@@ -2,6 +2,7 @@ import { connectPostgres } from '../../../services/supabase-api/src/database.ts'
 import { SupabasePrivateBucket } from '../../../services/supabase-api/src/storage.ts';
 import { PostgresJobQueue } from '../../../services/supabase-api/src/jobs.ts';
 import { AuthenticatedService } from '../../../services/supabase-api/src/service-fetcher.ts';
+import { configuredHostedFace } from '../../../services/supabase-api/src/hosted-openface-client.ts';
 import { createModelServices } from '../../../services/supabase-api/src/model-services.ts';
 import { createApp, createHandler } from '../../../services/supabase-api/src/index.ts';
 import { RestoreJournalClient } from '../../../services/supabase-api/src/restore-journal.ts';
@@ -22,6 +23,7 @@ const journal=new RestoreJournalClient(required('RESTORE_JOURNAL_URL'),required(
 const downloadKeys={MEDIA_SIGNING_SECRET:value('MEDIA_SIGNING_SECRET'),DOWNLOAD_RECEIPT_KEY_ID:value('DOWNLOAD_RECEIPT_KEY_ID'),DOWNLOAD_RECEIPT_KEYS_JSON:value('DOWNLOAD_RECEIPT_KEYS_JSON')};
 const db=connectPostgres(value('LOVELIES_DATABASE_URL')??required('SUPABASE_DB_URL'),value('LOVELIES_DATABASE_CA'),new RestoreDatabaseFence(journal,downloadKeys));
 const env:SupabaseEnv={
+  HOSTED_OPENFACE:configuredHostedFace(value),
   APP_ENV:value('APP_ENV')??'production',...downloadKeys,
   PHOTOS:new SupabasePrivateBucket(projectUrl,storageSecret,'lovelies-photos'),
   QUARANTINE:new SupabasePrivateBucket(projectUrl,storageSecret,'lovelies-quarantine'),
